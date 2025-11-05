@@ -135,7 +135,6 @@ Process large volumes of logs from ClickHouse with parallel processing and batch
   --user myuser \
   --password mypass \
   --database ethereum \
-  --port 8443 \
   --blockrange 18000000-18001000 \
   --output-dir decoded_logs
 
@@ -147,7 +146,7 @@ Process large volumes of logs from ClickHouse with parallel processing and batch
   --database ethereum \
   --port 9440 \
   --blockrange 1000-5000 \
-  --workers 16 \
+  --workers 8 \
   --output-dir results \
   --json \
   --log-level debug \
@@ -159,8 +158,7 @@ Process large volumes of logs from ClickHouse with parallel processing and batch
   --user default \
   --password '' \
   --database ethereum \
-  --port 9440 \
-  --blockrange 1000-5000 \
+  --blockrange 100000-500000 \
   --workers 16 \
   --insert-decoded-logs
 ```
