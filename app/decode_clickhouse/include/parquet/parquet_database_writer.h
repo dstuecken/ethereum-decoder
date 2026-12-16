@@ -29,9 +29,10 @@ public:
 
     // Create output directory if it doesn't exist
     bool createOutputDirectory();
-    
-    // Thread-safe method to write all logs for a specific block
-    bool writeBlockAtomic(uint64_t blockNumber, const std::vector<ethereum_decoder::DecodedLogRecord>& records);
+
+    // Writes the block straight to its own file, bypassing the batch queue.
+    // Safe across threads as long as each call writes a different block.
+    bool writeBlock(uint64_t blockNumber, const std::vector<ethereum_decoder::DecodedLogRecord>& records) override;
 
 protected:
     bool writeBatch(const std::vector<ethereum_decoder::DecodedLogRecord>& records) override;

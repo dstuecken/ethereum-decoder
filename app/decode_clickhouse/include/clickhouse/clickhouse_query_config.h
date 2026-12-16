@@ -26,9 +26,6 @@ public:
     std::string getContractABIQuery() const { return contractABIQuery_; }
     std::string getDecodedLogsInsertQuery() const { return decodedLogsInsertQuery_; }
     
-    // Deprecated - kept for backward compatibility
-    std::string getDecodedLogsInsertTable() const { return "decoded_logs"; }
-    
     // ClickHouse settings
     const std::vector<std::string>& getAsyncInsertSettings() const { return asyncInsertSettings_; }
 

@@ -30,9 +30,7 @@ bool ParquetDatabaseWriter::createOutputDirectory() {
     }
 }
 
-bool ParquetDatabaseWriter::writeBlockAtomic(uint64_t blockNumber, const std::vector<ethereum_decoder::DecodedLogRecord>& records) {
-    // This method is designed to be thread-safe - each thread writes to a different block file
-    // No mutex needed here since each block gets its own file
+bool ParquetDatabaseWriter::writeBlock(uint64_t blockNumber, const std::vector<ethereum_decoder::DecodedLogRecord>& records) {
     return writeBlockRecords(blockNumber, records);
 }
 

@@ -2,6 +2,7 @@
 
 #include "../../ethereum_decoder/include/types.h"
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace decode_clickhouse {
@@ -28,6 +29,13 @@ public:
      * Should be called before application exit
      */
     virtual void flush();
+
+    /**
+     * Write all records of one block. Safe to call from several threads at once.
+     * The default queues the records through write() under a lock; writers that can
+     * write a block directly override this.
+     */
+    virtual bool writeBlock(uint64_t blockNumber, const std::vector<ethereum_decoder::DecodedLogRecord>& records);
 
     /**
      * Get the current number of pending records in the batch
@@ -62,6 +70,7 @@ protected:
     std::vector<ethereum_decoder::DecodedLogRecord> pendingRecords_;
     size_t totalWritten_;
     size_t totalFailed_;
+    std::mutex writeMutex_;
     
 private:
     void flushIfNeeded();

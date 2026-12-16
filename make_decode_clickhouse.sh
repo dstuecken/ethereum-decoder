@@ -31,14 +31,15 @@ if [[ "$DISABLE_PARQUET" != "1" ]]; then
         PARQUET_CFLAGS="-DENABLE_PARQUET -I$ARROW_DIR/cpp/src -I$ARROW_DIR/cpp/build/src"
         # Check if thrift library exists and add it to link flags
         # Also add required system libraries for Arrow: zlib and mimalloc
+        PARQUET_LDFLAGS="-L$ARROW_DIR/cpp/build/release -larrow -lparquet"
         if [[ -f "$ARROW_DIR/cpp/build/lib/libthrift.a" ]]; then
-            PARQUET_LDFLAGS="-L$ARROW_DIR/cpp/build/release -L$ARROW_DIR/cpp/build/lib -larrow -lparquet -lthrift -lz"
+            PARQUET_LDFLAGS="$PARQUET_LDFLAGS -L$ARROW_DIR/cpp/build/lib -lthrift"
         elif [[ -f "$ARROW_DIR/cpp/build/thrift_ep-install/lib/libthrift.a" ]]; then
-            PARQUET_LDFLAGS="-L$ARROW_DIR/cpp/build/release -L$ARROW_DIR/cpp/build/thrift_ep-install/lib -larrow -lparquet -lthrift -lz"
+            PARQUET_LDFLAGS="$PARQUET_LDFLAGS -L$ARROW_DIR/cpp/build/thrift_ep-install/lib -lthrift"
         else
             echo "Warning: Thrift library not found, linking without it (may cause issues)"
-            PARQUET_LDFLAGS="-L$ARROW_DIR/cpp/build/release -larrow -lparquet -lz"
         fi
+        PARQUET_LDFLAGS="$PARQUET_LDFLAGS -lz"
         
         # Add mimalloc if it was built with Arrow
         if [[ -f "$ARROW_DIR/cpp/build/mimalloc_ep/src/mimalloc_ep/lib/mimalloc-2.2/libmimalloc.a" ]]; then

@@ -21,6 +21,14 @@ void DatabaseWriter::write(const ethereum_decoder::DecodedLogRecord& record) {
     flushIfNeeded();
 }
 
+bool DatabaseWriter::writeBlock(uint64_t /*blockNumber*/, const std::vector<ethereum_decoder::DecodedLogRecord>& records) {
+    std::lock_guard<std::mutex> lock(writeMutex_);
+    for (const auto& record : records) {
+        write(record);
+    }
+    return true;
+}
+
 void DatabaseWriter::flush() {
     if (pendingRecords_.empty()) {
         return;
