@@ -3,6 +3,7 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <algorithm>
 #include <spdlog/spdlog.h>
 #include <nlohmann/json.hpp>
@@ -64,82 +65,63 @@ void ClickHouseQueryConfig::loadDefaults() {
     initializeDefaultSettings();
 }
 
+namespace {
+
+// Replace every occurrence of placeholder in str with value. Searching resumes after the
+// inserted value, so a value that contains the placeholder is not substituted again.
+void replaceAll(std::string& str, std::string_view placeholder, const std::string& value) {
+    size_t pos = 0;
+    while ((pos = str.find(placeholder, pos)) != std::string::npos) {
+        str.replace(pos, placeholder.size(), value);
+        pos += value.size();
+    }
+}
+
+// Escape single quotes for use inside a single-quoted SQL string literal
+std::string escapeString(const std::string& str) {
+    std::string escaped;
+    escaped.reserve(str.size());
+    for (char c : str) {
+        if (c == '\'') {
+            escaped += "''";
+        } else {
+            escaped += c;
+        }
+    }
+    return escaped;
+}
+
+} // namespace
+
 std::string ClickHouseQueryConfig::formatLogStreamQuery(uint64_t startBlock, uint64_t endBlock, 
                                                        size_t pageSize, size_t offset) const {
     std::string query = logStreamQuery_;
     
-    // Replace placeholders
-    std::string startStr = std::to_string(startBlock);
-    std::string endStr = std::to_string(endBlock);
-    std::string pageSizeStr = std::to_string(pageSize);
-    std::string offsetStr = std::to_string(offset);
-    
-    size_t pos;
-    while ((pos = query.find("{START_BLOCK}")) != std::string::npos) {
-        query.replace(pos, 13, startStr);
-    }
-    while ((pos = query.find("{END_BLOCK}")) != std::string::npos) {
-        query.replace(pos, 11, endStr);
-    }
-    while ((pos = query.find("{PAGE_SIZE}")) != std::string::npos) {
-        query.replace(pos, 11, pageSizeStr);
-    }
-    while ((pos = query.find("{OFFSET}")) != std::string::npos) {
-        query.replace(pos, 8, offsetStr);
-    }
+    replaceAll(query, "{START_BLOCK}", std::to_string(startBlock));
+    replaceAll(query, "{END_BLOCK}", std::to_string(endBlock));
+    replaceAll(query, "{PAGE_SIZE}", std::to_string(pageSize));
+    replaceAll(query, "{OFFSET}", std::to_string(offset));
     
     return query;
 }
 
 std::string ClickHouseQueryConfig::formatContractABIQuery(const std::string& addressList) const {
     std::string query = contractABIQuery_;
-    
-    size_t pos;
-    while ((pos = query.find("{ADDRESS_LIST}")) != std::string::npos) {
-        query.replace(pos, 14, addressList);
-    }
-    
+    replaceAll(query, "{ADDRESS_LIST}", addressList);
+
     return query;
 }
 
 std::string ClickHouseQueryConfig::formatDecodedLogsInsertQuery(const ethereum_decoder::DecodedLogRecord& log) const {
     std::string query = decodedLogsInsertQuery_;
-    
-    // Helper function to escape single quotes in strings
-    auto escapeString = [](const std::string& str) {
-        std::string escaped = str;
-        size_t pos = 0;
-        while ((pos = escaped.find("'", pos)) != std::string::npos) {
-            escaped.replace(pos, 1, "''");
-            pos += 2;
-        }
-        return escaped;
-    };
-    
-    // Replace placeholders with actual values
-    size_t pos;
-    while ((pos = query.find("{transactionHash}")) != std::string::npos) {
-        query.replace(pos, 17, escapeString(log.transactionHash));
-    }
-    while ((pos = query.find("{logIndex}")) != std::string::npos) {
-        query.replace(pos, 10, std::to_string(log.logIndex));
-    }
-    while ((pos = query.find("{contractAddress}")) != std::string::npos) {
-        query.replace(pos, 17, escapeString(log.contractAddress));
-    }
-    while ((pos = query.find("{eventName}")) != std::string::npos) {
-        query.replace(pos, 11, escapeString(log.eventName));
-    }
-    while ((pos = query.find("{eventSignature}")) != std::string::npos) {
-        query.replace(pos, 16, escapeString(log.eventSignature));
-    }
-    while ((pos = query.find("{signature}")) != std::string::npos) {
-        query.replace(pos, 11, escapeString(log.signature));
-    }
-    while ((pos = query.find("{args}")) != std::string::npos) {
-        query.replace(pos, 6, escapeString(log.args));
-    }
-    
+    replaceAll(query, "{transactionHash}", escapeString(log.transactionHash));
+    replaceAll(query, "{logIndex}", std::to_string(log.logIndex));
+    replaceAll(query, "{contractAddress}", escapeString(log.contractAddress));
+    replaceAll(query, "{eventName}", escapeString(log.eventName));
+    replaceAll(query, "{eventSignature}", escapeString(log.eventSignature));
+    replaceAll(query, "{signature}", escapeString(log.signature));
+    replaceAll(query, "{args}", escapeString(log.args));
+
     return query;
 }
 

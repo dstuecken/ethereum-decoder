@@ -310,7 +310,7 @@ namespace decode_clickhouse
                                         {
                                             std::lock_guard<std::mutex> lock(decodedLogsMutex);
                                             decodedLogsByBlock[decodedLogRecord.blockNumber].
-                                                push_back(decodedLogRecord);
+                                                push_back(std::move(decodedLogRecord));
                                         }
 
                                         ++pageDecodedCount;
@@ -388,18 +388,19 @@ namespace decode_clickhouse
                         pageDecodedCount.load(), decodedLogsByBlock.size()
                     );
 
-                    // Prepare block numbers for parallel processing
-                    std::vector<uint64_t> blockNumbers;
-                    for (const auto& [blockNum, logs] : decodedLogsByBlock)
+                    // Index the blocks so writer threads can claim them by position
+                    std::vector<const std::pair<const uint64_t, std::vector<ethereum_decoder::DecodedLogRecord>>*> blocks;
+                    blocks.reserve(decodedLogsByBlock.size());
+                    for (const auto& entry : decodedLogsByBlock)
                     {
-                        blockNumbers.push_back(blockNum);
+                        blocks.push_back(&entry);
                     }
 
                     std::atomic<size_t> blocksWritten{0};
                     std::atomic<size_t> writeFailed{0};
 
                     // Create writer threads for parallel block writing
-                    size_t numWriterThreads = std::min(static_cast<size_t>(args.parallelWorkers), blockNumbers.size());
+                    size_t numWriterThreads = std::min(static_cast<size_t>(args.parallelWorkers), blocks.size());
                     std::vector<std::thread> writerThreads;
                     std::atomic<size_t> blockIndex{0};
 
@@ -410,37 +411,21 @@ namespace decode_clickhouse
                             while (true)
                             {
                                 size_t idx = blockIndex.fetch_add(1);
-                                if (idx >= blockNumbers.size())
+                                if (idx >= blocks.size())
                                 {
                                     break;
                                 }
 
-                                uint64_t blockNum = blockNumbers[idx];
-                                const auto& blockLogs = decodedLogsByBlock[blockNum];
+                                const auto& [blockNum, blockLogs] = *blocks[idx];
 
                                 try
                                 {
                                     // Write to all writers (Parquet/JSON and optionally ClickHouse)
                                     for (auto& writer : writers)
                                     {
-                                        // Check if this is a ParquetDatabaseWriter for atomic block writes
-                                        auto* parquetWriter = dynamic_cast<decode_clickhouse::ParquetDatabaseWriter*>(
-                                            writer.get());
-                                        if (parquetWriter)
+                                        if (!writer->writeBlock(blockNum, blockLogs))
                                         {
-                                            // Use atomic block write for Parquet/JSON files
-                                            if (!parquetWriter->writeBlockAtomic(blockNum, blockLogs))
-                                            {
-                                                throw std::runtime_error("Failed to write block atomically");
-                                            }
-                                        }
-                                        else
-                                        {
-                                            // For other writers (e.g., ClickHouse), write logs individually
-                                            for (const auto& log : blockLogs)
-                                            {
-                                                writer->write(log);
-                                            }
+                                            throw std::runtime_error("Failed to write block");
                                         }
                                     }
                                     ++blocksWritten;
