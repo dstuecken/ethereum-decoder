@@ -1,6 +1,24 @@
-# Ethereum Log Decoder (C++)
+# EVM Event Log Decoder (C++)
 
-A high-performance C++ library and applications for decoding Ethereum event logs using ABI (Application Binary Interface) files. This project provides both a core decoding library and two specialized applications for different use cases.
+A high-performance C++ library and toolset for decoding event logs from **any EVM-compatible chain**: Ethereum mainnet, L2s such as Arbitrum, Optimism and Base, sidechains such as Polygon, BNB Chain and Avalanche C-Chain, and testnets. Give it a contract ABI and the raw log (`topics` + `data`), and it returns the event name and typed, named arguments.
+
+It works for any contract and any event, not only token standards like ERC-20 or ERC-721. Every EVM chain uses the same Solidity ABI encoding and the same Keccak-256 event signatures, so nothing is chain-specific. If you have the ABI, the event can be decoded (see the type limits below).
+
+### What it decodes
+
+- Any event defined in a contract's ABI JSON, matched by its `topic0` signature hash
+- Indexed parameters (from topics) and non-indexed parameters (from data)
+- Solidity ABI types: `address`, `bool`, `uint<N>`/`int<N>`, `bytes<N>`, dynamic `bytes` and `string`, and fixed or dynamic arrays of `address`, integer and `string` values
+- Proxy contracts: in `decode_clickhouse`, logs emitted by a proxy are decoded with its implementation's ABI when `IMPLEMENTATION_ADDRESS` is set
+
+Not supported yet: tuple (struct) parameters make the whole event fail to decode (`decode_clickhouse` counts it as skipped), and arrays of `bool` or `bytes` currently come back empty.
+
+### Components
+
+This project provides a core decoding library and two applications:
+
+- **`decode_log`**: decode a single log from the command line
+- **`decode_clickhouse`**: bulk-decode logs for a block range stored in ClickHouse, in parallel
 
 ## Project Structure
 
@@ -8,17 +26,16 @@ This project consists of:
 
 ### 1. **ethereum_decoder** (Core Library)
 - **Location**: `app/ethereum_decoder/`
-- **Purpose**: Core library providing Ethereum log decoding functionality
+- **Purpose**: Core library providing EVM log decoding functionality
 - **Features**:
   - ABI parsing from JSON files
-  - Event log decoding with full Solidity type support
+  - Event log decoding for the common Solidity ABI types
   - Keccak256 hashing for event signatures
-  - Type decoding for all Ethereum ABI types
 - **Build Output**: `lib/libethereum_decoder.a`
 
 ### 2. **decode_log** (CLI Application)
 - **Location**: `app/decode_log/`
-- **Purpose**: Command-line tool for decoding individual Ethereum logs
+- **Purpose**: Command-line tool for decoding individual EVM logs
 - **Features**:
   - Decode single logs from command-line input
   - Support for human-readable and JSON output formats
@@ -29,7 +46,8 @@ This project consists of:
 - **Location**: `app/decode_clickhouse/`
 - **Purpose**: High-performance streaming processor for bulk log decoding
 - **Features**:
-  - Stream logs directly from ClickHouse database
+  - Stream logs for a block range directly from a ClickHouse database (any EVM chain's logs)
+  - Fetch the matching contract ABIs from ClickHouse automatically
   - Parallel processing with configurable worker threads
   - Output to Parquet files (with Apache Arrow) or JSON
   - Optional direct insertion back to ClickHouse
@@ -43,7 +61,7 @@ This project consists of:
 
 - C++17 compatible compiler (GCC 7+, Clang 6+)
 - Git (for fetching dependencies)
-- (Optional) Apache Arrow for Parquet support: `brew install apache-arrow`
+- (Optional) Apache Arrow for Parquet support. `install_dependencies.sh` builds it, or use a system install (`brew install apache-arrow`)
 - (Optional) ClickHouse C++ client dependencies
 
 ### Quick Start
@@ -60,8 +78,10 @@ cd ethereum-decoder
 # Build individual components:
 ./make_ethereum_decoder_lib.sh    # Build core library
 ./make_decode_log.sh              # Build decode_log application
-ENABLE_PARQUET=1 ./make_decode_clickhouse.sh  # Build decode_clickhouse with Parquet
+./make_decode_clickhouse.sh       # Build decode_clickhouse (Parquet enabled by default)
 ```
+
+Or build everything at once with `make`.
 
 ### Individual Build Scripts
 
@@ -75,8 +95,8 @@ Build specific components:
 ./make_decode_log.sh
 
 # Build only decode_clickhouse application (auto-builds library if needed)
-ENABLE_PARQUET=1 ./make_decode_clickhouse.sh  # With Parquet support
-./make_decode_clickhouse.sh                    # Without Parquet (JSON only)
+./make_decode_clickhouse.sh                    # With Parquet support (default)
+DISABLE_PARQUET=1 ./make_decode_clickhouse.sh  # Without Parquet (JSON only)
 ```
 
 ### Build Output
@@ -96,7 +116,7 @@ ethereum-decoder/
 
 ### decode_log - CLI Log Decoder
 
-Decode individual Ethereum event logs from the command line.
+Decode individual event logs from any EVM chain from the command line. Pass the ABI of the contract that emitted the log; `resources/abis/erc20.json` is only an example.
 
 **Basic Usage:**
 ```bash
@@ -125,7 +145,37 @@ Decode individual Ethereum event logs from the command line.
 
 ### decode_clickhouse - Streaming Log Decoder
 
-Process large volumes of logs from ClickHouse with parallel processing and batch output.
+Process large volumes of logs from ClickHouse with parallel processing and batch output. The tool doesn't care which chain the logs come from: point it at a database containing logs from Ethereum, an L2 or any other EVM chain, together with the ABIs of the contracts you want decoded.
+
+**Required tables:**
+
+The built-in queries read from two tables in the database given with `--database`. Column names must match; types can be adjusted as noted.
+
+```sql
+-- Raw event logs (one row per log)
+CREATE TABLE logs (
+    transactionHash String,
+    blockNumber     UInt64,            -- UInt32 / Int64 also accepted
+    address         String,            -- emitting contract, lowercase 0x-hex
+    data            String,
+    logIndex        UInt64,            -- UInt32 / Int64 also accepted
+    topic0          Nullable(String),
+    topic1          Nullable(String),
+    topic2          Nullable(String),
+    topic3          Nullable(String),
+    removed         UInt8
+) ENGINE = MergeTree ORDER BY (blockNumber, logIndex);
+
+-- Contract ABIs used for decoding
+CREATE TABLE decoded_contracts (
+    ADDRESS                String,     -- contract address, lowercase 0x-hex
+    NAME                   String,
+    ABI                    String,     -- ABI JSON array
+    IMPLEMENTATION_ADDRESS String      -- for proxies: address the ABI belongs to, else ''
+) ENGINE = MergeTree ORDER BY ADDRESS;
+```
+
+Logs whose contract has no ABI in `decoded_contracts` are skipped and counted in the summary. With `--insert-decoded-logs`, results are written to a `decoded_logs` table (`transactionHash`, `logIndex`, `contractAddress`, `eventName`, `eventSignature`, `signature`, `args`). Queries can be customised; see [Query Configuration](resources/docs/QUERY_CONFIG_USAGE.md).
 
 **Basic Usage:**
 ```bash
@@ -138,15 +188,16 @@ Process large volumes of logs from ClickHouse with parallel processing and batch
   --blockrange 18000000-18001000 \
   --output-dir decoded_logs
 
-# With all options
+# With all options (local server on the native port)
 ./bin/decode_clickhouse \
   --host localhost \
   --user default \
-  --password '' \
+  --password mypass \
   --database ethereum \
-  --port 9440 \
+  --port 9000 \
   --blockrange 1000-5000 \
   --workers 8 \
+  --logs-page-size 50000 \
   --output-dir results \
   --json \
   --log-level debug \
@@ -156,7 +207,7 @@ Process large volumes of logs from ClickHouse with parallel processing and batch
 ./bin/decode_clickhouse \
   --host localhost \
   --user default \
-  --password '' \
+  --password mypass \
   --database ethereum \
   --blockrange 100000-500000 \
   --workers 16 \
@@ -168,13 +219,14 @@ Process large volumes of logs from ClickHouse with parallel processing and batch
 **Required:**
 - `--host <hostname>`: ClickHouse server hostname
 - `--user <username>`: ClickHouse username
-- `--password <password>`: ClickHouse password
+- `--password <password>`: ClickHouse password (must not be empty)
 - `--database <database>`: ClickHouse database name
-- `--port <port>`: ClickHouse port (8443 for HTTPS, 9440 for native SSL)
 - `--blockrange <start-end>`: Block range to process (e.g., 1000-2000)
 
 **Optional:**
+- `--port <port>`: ClickHouse native-protocol port (default: 8443). Use 9440 for ClickHouse Cloud, 9000 for a local server. TLS is enabled automatically for `*.clickhouse.cloud` hosts
 - `--workers <count>`: Number of parallel workers (default: 8)
+- `--logs-page-size <size>`: Number of logs fetched per query page (default: 25000)
 - `--insert-decoded-logs`: Insert decoded logs back to ClickHouse
 - `--output-dir <dir>`: Output directory for files (default: decoded_logs)
 - `--json`: Force JSON output instead of Parquet
@@ -194,7 +246,7 @@ The application shows real-time progress:
 
 ## Library Integration
 
-For detailed information on using the ethereum_decoder library in your own C++ projects, see [Library Usage Guide](resources/docs/LIBRARY_USE.md).
+The core library is chain-agnostic and can be linked into your own C++ projects: build `lib/libethereum_decoder.a` and include the headers in `app/ethereum_decoder/include/`. See `app/decode_log/` for a minimal example of loading an ABI and decoding a log.
 
 ## Dependencies
 
@@ -203,7 +255,7 @@ The project uses the following dependencies (automatically installed by `install
 - **spdlog**: Fast C++ logging library
 - **nlohmann/json**: JSON parsing and serialization
 - **ClickHouse C++ client**: For database connectivity
-- **Apache Arrow** (optional): For Parquet file support
+- **Apache Arrow** (on by default, can be disabled): For Parquet file support
 - **Abseil**: Required by ClickHouse client
 
 ## Performance
@@ -235,13 +287,14 @@ Test the applications:
 
 ### Missing ABIs
 If decode_clickhouse reports "No ABI found for contract", ensure:
-1. ABIs are loaded in your ClickHouse database
-2. The contract addresses in logs match the ABIs
+1. ABIs are loaded into the `decoded_contracts` table
+2. Addresses in `logs.address` and `decoded_contracts.ADDRESS` use the same format (lowercase `0x`-hex)
+3. For proxy contracts, the implementation's ABI is stored with `IMPLEMENTATION_ADDRESS` set
 
 ### Parquet Support
 If Parquet files aren't being created:
-1. Install Apache Arrow: `brew install apache-arrow`
-2. Rebuild with: `ENABLE_PARQUET=1 ./make_decode_clickhouse.sh`
+1. Make sure Arrow was built by `./install_dependencies.sh` (or install it system-wide: `brew install apache-arrow`)
+2. Rebuild with: `./make_decode_clickhouse.sh` and check that it reports Arrow/Parquet libraries were found
 3. Or use `--json` flag to force JSON output
 
 ### OpenSSL Issues
@@ -269,15 +322,14 @@ If dependencies fail to build:
 ```bash
 # Clean build artifacts only (keep dependencies)
 ./clean.sh
-# or: make -f Makefile.manual clean
+# or: make clean
 
 # Clean everything including dependencies
 ./clean.sh --deps
-# or: make -f Makefile.manual clean-all
 
 # Clean only dependencies (keep build files)
 ./clean.sh --deps-only
-# or: make -f Makefile.manual clean-deps
+# or: make clean-deps
 ```
 
 ## License
