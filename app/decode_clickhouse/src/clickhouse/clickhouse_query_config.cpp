@@ -110,13 +110,16 @@ void replaceAll(std::string& str, std::string_view placeholder, const std::strin
     }
 }
 
-// Escape single quotes for use inside a single-quoted SQL string literal
+// Escape for use inside a single-quoted ClickHouse string literal: backslashes too, since ClickHouse
+// treats \ as an escape character (ABI names and decoded strings are untrusted input)
 std::string escapeString(const std::string& str) {
     std::string escaped;
     escaped.reserve(str.size());
     for (char c : str) {
         if (c == '\'') {
-            escaped += "''";
+            escaped += "\\'";
+        } else if (c == '\\') {
+            escaped += "\\\\";
         } else {
             escaped += c;
         }

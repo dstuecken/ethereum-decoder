@@ -232,7 +232,14 @@ std::vector<DecodedValue> TypeDecoder::decodeArray(const std::string& elementTyp
     if (length == 0) {
         // Dynamic array - read length first
         std::string lengthHex = readBytes32(hexData, offset);
+        if (lengthHex.find_first_not_of('0') < 48) {
+            throw std::runtime_error("Array length out of range");
+        }
         length = std::stoull(lengthHex, nullptr, 16);
+    }
+    // every element takes at least one 32-byte word: a larger length cannot be valid (and must not drive the loop)
+    if (offset > hexData.size() || length > (hexData.size() - offset) / 64) {
+        throw std::runtime_error("Array length exceeds the data");
     }
     
     if (isDynamicType(elementType)) {
@@ -242,7 +249,16 @@ std::vector<DecodedValue> TypeDecoder::decodeArray(const std::string& elementTyp
         
         for (size_t i = 0; i < length; i++) {
             std::string offsetHex = readBytes32(hexData, offset);
-            elementOffsets.push_back(baseOffset + std::stoull(offsetHex, nullptr, 16) * 2);
+            if (offsetHex.find_first_not_of('0') < 48) {
+                throw std::runtime_error("Array element offset out of range");
+            }
+            size_t elementOffset = baseOffset + std::stoull(offsetHex, nullptr, 16) * 2;
+            // standard encoders write elements in order; requiring strictly increasing offsets stops many
+            // elements from pointing at the same large payload (quadratic work on hostile data)
+            if (!elementOffsets.empty() && elementOffset <= elementOffsets.back()) {
+                throw std::runtime_error("Array element offsets are not increasing");
+            }
+            elementOffsets.push_back(elementOffset);
         }
         
         // Then decode each element at its offset

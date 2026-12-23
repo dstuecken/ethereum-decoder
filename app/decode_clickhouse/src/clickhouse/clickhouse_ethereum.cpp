@@ -230,7 +230,8 @@ namespace decode_clickhouse {
                 // Use configurable query
                 std::string queryStr = queryConfig_.formatContractABIQuery(addressList.str());
 
-                client->Select(queryStr, [&contractMap](const clickhouse::Block &block) {
+                std::map<std::string, ContractABI> viaImplementation;
+                client->Select(queryStr, [&contractMap, &viaImplementation](const clickhouse::Block &block) {
                     for (size_t i = 0; i < block.GetRowCount(); ++i) {
                         ContractABI contract;
                         contract.address = readString(block[0], i);
@@ -238,12 +239,16 @@ namespace decode_clickhouse {
                         contract.abi = readString(block[2], i);
                         contract.implementationAddress = readString(block[3], i);
 
-                        contractMap[contract.address] = contract;
                         if (!contract.implementationAddress.empty()) {
-                            contractMap[contract.implementationAddress] = contract;
+                            viaImplementation.emplace(contract.implementationAddress, contract);
                         }
+                        contractMap[contract.address] = std::move(contract);
                     }
                 });
+                // a row's own ADDRESS always wins over an ABI reached through another row's IMPLEMENTATION_ADDRESS
+                for (auto& [address, contract] : viaImplementation) {
+                    contractMap.emplace(address, std::move(contract));
+                }
             } catch (const std::exception &e) {
                 spdlog::error("Failed to batch fetch contract ABIs: {}", e.what());
                 resetQuietly(client);
