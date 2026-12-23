@@ -24,7 +24,7 @@ private:
     ABIEvent parseEvent(const nlohmann::json& eventJson);
     
     // Helper to parse input/output parameters
-    ABIInput parseInput(const nlohmann::json& inputJson);
+    ABIInput parseInput(const nlohmann::json& inputJson, int depth = 0);
     
     // Compute event signature hash
     std::string computeEventSignature(const ABIEvent& event);

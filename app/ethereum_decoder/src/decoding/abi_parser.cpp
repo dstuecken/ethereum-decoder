@@ -15,13 +15,16 @@ namespace ethereum_decoder {
 namespace {
 // The decoder recurses over array/tuple nesting, so bound it (Solidity code never comes close)
 bool typeWithinLimits(const std::string& canonical) {
-    // recursion depth is at most the number of tuple and array levels on a path: bound their total
-    if (canonical.size() > 4096) return false;
-    size_t levels = 0;
+    // the decoder walks these strings per element and recurses per tuple/array level: keep both small
+    if (canonical.size() > 1024) return false;
+    int depth = 0, maxDepth = 0;
+    size_t dims = 0;
     for (char c : canonical) {
-        if (c == '(' || c == '[') ++levels;
+        if (c == '(') maxDepth = std::max(maxDepth, ++depth);
+        else if (c == ')') --depth;
+        else if (c == '[') ++dims;
     }
-    return levels <= 256;
+    return maxDepth <= 16 && dims <= 32;
 }
 }  // namespace
 
@@ -40,7 +43,12 @@ std::unique_ptr<ABI> ABIParser::parseFromString(const std::string& jsonStr) {
         
         for (const auto& item : abiJson) {
             if (item["type"] == "event") {
-                ABIEvent event = parseEvent(item);
+                ABIEvent event;
+                try {
+                    event = parseEvent(item);
+                } catch (const std::length_error&) {
+                    continue;  // absurdly nested types: skip the event, keep the rest of the ABI
+                }
                 if (!typesWithinLimits(event)) {
                     continue;  // absurdly nested or long types: skip the event, keep the rest of the ABI
                 }
@@ -97,7 +105,10 @@ ABIEvent ABIParser::parseEvent(const nlohmann::json& eventJson) {
     return event;
 }
 
-ABIInput ABIParser::parseInput(const nlohmann::json& inputJson) {
+ABIInput ABIParser::parseInput(const nlohmann::json& inputJson, int depth) {
+    if (depth > 16) {
+        throw std::length_error("ABI type nesting too deep");
+    }
     ABIInput input;
     
     input.name = inputJson.value("name", "");
@@ -107,7 +118,7 @@ ABIInput ABIParser::parseInput(const nlohmann::json& inputJson) {
     // Handle tuple components
     if (inputJson.contains("components")) {
         for (const auto& componentJson : inputJson["components"]) {
-            input.components.push_back(parseInput(componentJson));
+            input.components.push_back(parseInput(componentJson, depth + 1));
         }
     }
     

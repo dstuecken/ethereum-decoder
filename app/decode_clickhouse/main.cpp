@@ -159,6 +159,8 @@ namespace decode_clickhouse
 
             // Parsed decoders survive across pages; nullptr marks an address without a (usable) ABI
             std::unordered_map<std::string, std::shared_ptr<ethereum_decoder::EthereumDecoder>> decoderCache;
+            // contracts with the same ABI text (factory-made pools, tokens, ...) share one parsed decoder
+            std::unordered_map<std::string, std::shared_ptr<ethereum_decoder::EthereumDecoder>> decoderByAbi;
             std::unordered_map<std::string, std::string> abiNameCache;
             std::atomic<size_t> abiFetchFailures{0};
 
@@ -224,8 +226,17 @@ namespace decode_clickhouse
                         {
                             try
                             {
-                                decoder = std::make_shared<ethereum_decoder::EthereumDecoder>(
-                                    abiParser.parseFromString(found->second.abi));
+                                auto shared = decoderByAbi.find(found->second.abi);
+                                if (shared != decoderByAbi.end())
+                                {
+                                    decoder = shared->second;
+                                }
+                                else
+                                {
+                                    decoder = std::make_shared<ethereum_decoder::EthereumDecoder>(
+                                        abiParser.parseFromString(found->second.abi));
+                                    decoderByAbi.emplace(found->second.abi, decoder);
+                                }
                                 abiNameCache[address] = found->second.name;
                             }
                             catch (const std::exception& e)
