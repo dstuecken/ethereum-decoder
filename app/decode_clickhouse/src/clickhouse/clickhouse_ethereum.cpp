@@ -92,6 +92,16 @@ namespace decode_clickhouse {
             }
         }
 
+        // A connection whose query failed may be mid-protocol (e.g. after a receive timeout): reconnect it
+        // before it goes back to the pool
+        void resetQuietly(const std::shared_ptr<clickhouse::Client>& client) {
+            try {
+                client->ResetConnection();
+            } catch (const std::exception& e) {
+                spdlog::warn("Reconnect after a failed query failed too (will retry on next use): {}", e.what());
+            }
+        }
+
         void logStreamError(const std::string& error_msg) {
             if (error_msg.find("OpenSSL error") != std::string::npos ||
                 error_msg.find("SSL") != std::string::npos ||
@@ -154,6 +164,7 @@ namespace decode_clickhouse {
                 }
             } catch (const std::exception& e) {
                 logStreamError(e.what());
+                resetQuietly(client);
                 std::lock_guard<std::mutex> lock(mutex);
                 producerFailed = true;
             }
@@ -235,6 +246,7 @@ namespace decode_clickhouse {
                 });
             } catch (const std::exception &e) {
                 spdlog::error("Failed to batch fetch contract ABIs: {}", e.what());
+                resetQuietly(client);
                 ok = false;
             }
             client_.getPool()->returnConnection(client);
@@ -340,6 +352,7 @@ namespace decode_clickhouse {
             return true;
         } catch (const std::exception &e) {
             spdlog::error("Failed to insert decoded logs: {}", e.what());
+            resetQuietly(client);
             client_.getPool()->returnConnection(client);
             return false;
         }

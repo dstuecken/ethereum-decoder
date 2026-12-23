@@ -267,6 +267,7 @@ The last line of stdout is a machine-readable summary (`processed=â€¦ decoded=â€
 - `--log-level <level>`: Logging verbosity: debug, info, warning, error (default: info)
 - `--log-file <path>`: Log file path (default: decode_clickhouse.log)
 - `--sql-config-dir <dir>`: Directory with custom SQL queries and `config.json`
+- `--timeout <seconds>`: Socket send/receive timeout (default: 300; was a fixed 30, which a busy server can exceed while acknowledging a large insert)
 - `--no-files`: Do not write the per-block Parquet/JSON files (e.g. with `--insert-decoded-logs`)
 - `--args-format <full|compact>`: `full` (default) is the JSON document with event, typed parameters and raw log; `compact` is `{"param": value}` with integers up to 2^53-1 as numbers and larger ones as strings (about 4x faster to produce, 5x smaller)
 - `--insert-batch-size <n>`: Rows per ClickHouse insert (default: 100000)

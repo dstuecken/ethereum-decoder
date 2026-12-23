@@ -52,6 +52,11 @@ ClickHouseArgs DecodeClickhouseArgParser::parse(int argc, char *argv[]) {
             args.outputDir = argv[++i];
         } else if (arg == "--json") {
             args.useJsonOutput = true;
+        } else if (arg == "--timeout" && i + 1 < argc) {
+            args.config.timeoutSeconds = std::stoi(argv[++i]);
+            if (args.config.timeoutSeconds < 1) {
+                throw std::runtime_error("--timeout must be at least 1 second");
+            }
         } else if (arg == "--no-files") {
             args.writeFiles = false;
         } else if (arg == "--only-abi-events") {
@@ -121,6 +126,7 @@ void DecodeClickhouseArgParser::printUsage(const char *programName) const {
     std::cout << "  --sql-config-dir <dir>  Directory containing SQL config files (default: use built-in queries)" << std::endl;
     std::cout << "  --output-dir <dir>      Output directory for decoded logs (default: decoded_logs)" << std::endl;
     std::cout << "  --json                  Output in JSON format instead of Parquet (default: Parquet if available)" << std::endl;
+    std::cout << "  --timeout <seconds>     Socket send/receive timeout (default: 300)" << std::endl;
     std::cout << "  --no-files              Do not write the per-block Parquet/JSON files (e.g. with --insert-decoded-logs)" << std::endl;
     std::cout << "  --args-format <fmt>     full (default): event, parameters with types and raw log as JSON;" << std::endl;
     std::cout << "                          compact: {\"param\": value}, integers above 2^53-1 as strings (much faster)" << std::endl;
