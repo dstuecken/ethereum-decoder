@@ -29,7 +29,8 @@ private:
     // Decode non-indexed parameters from data
     std::vector<DecodedParam> decodeData(
         const std::string& data,
-        const std::vector<ABIInput>& inputs
+        const std::vector<ABIInput>& inputs,
+        const std::vector<std::string>& types
     );
     
     // Find matching event in ABI

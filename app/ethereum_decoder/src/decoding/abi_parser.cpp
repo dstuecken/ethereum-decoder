@@ -21,6 +21,15 @@ std::unique_ptr<ABI> ABIParser::parseFromString(const std::string& jsonStr) {
             if (item["type"] == "event") {
                 ABIEvent event = parseEvent(item);
                 event.signature = computeEventSignature(event);
+                event.signatureText = computeEventSignatureText(event);
+                for (const auto& input : event.inputs) {
+                    if (input.indexed) {
+                        event.indexedInputs.push_back(input);
+                    } else {
+                        event.dataInputs.push_back(input);
+                        event.dataTypes.push_back(input.type);
+                    }
+                }
                 
                 abi->events.push_back(event);
                 abi->eventsBySignature[event.signature] = event;
@@ -78,6 +87,15 @@ ABIInput ABIParser::parseInput(const nlohmann::json& inputJson) {
     }
     
     return input;
+}
+
+std::string ABIParser::computeEventSignatureText(const ABIEvent& event) {
+    std::string text = event.name + "(";
+    for (size_t i = 0; i < event.inputs.size(); i++) {
+        if (i > 0) text += ",";
+        text += getCanonicalType(event.inputs[i]);
+    }
+    return text + ")";
 }
 
 std::string ABIParser::computeEventSignature(const ABIEvent& event) {

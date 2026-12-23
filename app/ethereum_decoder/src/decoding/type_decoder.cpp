@@ -1,14 +1,58 @@
 #include "../include/crypto/type_decoder.h"
 #include "../include/utils.h"
 #include <algorithm>
-#include <regex>
 #include <sstream>
 
 namespace ethereum_decoder {
 
+namespace {
+// "bytes<N>" with 1 <= N <= 32 -> N, else 0 (replaces a std::regex built on every call)
+size_t fixedBytesLength(const std::string& type) {
+    if (type.size() <= 5 || type.compare(0, 5, "bytes") != 0) return 0;
+    size_t n = 0;
+    for (size_t i = 5; i < type.size(); ++i) {
+        if (type[i] < '0' || type[i] > '9') return 0;
+        n = n * 10 + static_cast<size_t>(type[i] - '0');
+        if (n > 32) return 0;
+    }
+    return n;
+}
+}  // namespace
+
 DecodedValue TypeDecoder::decodeValue(const std::string& type, const std::string& hexData, size_t& offset) {
-    std::string cleanData = Utils::removeHexPrefix(hexData);
+    // offsets index into the un-prefixed hex string; avoid copying the whole payload for every value
+    std::string stripped;
+    const bool prefixed = hexData.size() >= 2 && hexData[0] == '0' && (hexData[1] == 'x' || hexData[1] == 'X');
+    if (prefixed) stripped = hexData.substr(2);
+    const std::string& cleanData = prefixed ? stripped : hexData;
     
+    // Handle arrays first: "uint256[]" also starts with "uint"
+    if (!type.empty() && type.back() == ']') {
+        auto [elementType, arrayLength] = parseArrayType(type);
+        if (elementType.empty()) {
+            throw std::runtime_error("Unsupported type: " + type);
+        }
+        auto arrayValues = decodeArray(elementType, cleanData, offset, arrayLength);
+        std::vector<std::string> stringArray;
+        stringArray.reserve(arrayValues.size());
+        static const char* HEX = "0123456789abcdef";
+        for (const auto& val : arrayValues) {
+            if (const auto* s = std::get_if<std::string>(&val)) {
+                stringArray.push_back(*s);
+            } else if (const auto* b = std::get_if<bool>(&val)) {
+                stringArray.push_back(*b ? "true" : "false");
+            } else if (const auto* bytes = std::get_if<std::vector<uint8_t>>(&val)) {
+                std::string h = "0x";
+                for (uint8_t x : *bytes) {
+                    h += HEX[x >> 4];
+                    h += HEX[x & 15];
+                }
+                stringArray.push_back(std::move(h));
+            }
+        }
+        return stringArray;
+    }
+
     // Handle address type
     if (type == "address") {
         return decodeAddress(cleanData, offset);
@@ -30,10 +74,7 @@ DecodedValue TypeDecoder::decodeValue(const std::string& type, const std::string
     }
     
     // Handle fixed bytes types (bytes1, bytes2, ..., bytes32)
-    std::regex fixedBytesRegex("^bytes([0-9]+)$");
-    std::smatch match;
-    if (std::regex_match(type, match, fixedBytesRegex)) {
-        size_t length = std::stoul(match[1].str());
+    if (size_t length = fixedBytesLength(type)) {
         return decodeBytes(cleanData, offset, length);
     }
     
@@ -45,19 +86,6 @@ DecodedValue TypeDecoder::decodeValue(const std::string& type, const std::string
     // Handle string
     if (type == "string") {
         return decodeString(cleanData, offset);
-    }
-    
-    // Handle arrays
-    auto [elementType, arrayLength] = parseArrayType(type);
-    if (!elementType.empty()) {
-        auto arrayValues = decodeArray(elementType, cleanData, offset, arrayLength);
-        std::vector<std::string> stringArray;
-        for (const auto& val : arrayValues) {
-            if (std::holds_alternative<std::string>(val)) {
-                stringArray.push_back(std::get<std::string>(val));
-            }
-        }
-        return stringArray;
     }
     
     throw std::runtime_error("Unsupported type: " + type);
@@ -166,9 +194,9 @@ std::vector<uint8_t> TypeDecoder::decodeBytes(const std::string& hexData, size_t
         for (size_t i = 0; i < chunks; i++) {
             std::string chunk = readBytes32(hexData, offset);
             size_t charsToRead = std::min(hexChars - i * 64, size_t(64));
-            result.insert(result.end(), 
-                         Utils::hexToBytes(chunk.substr(0, charsToRead)).begin(),
-                         Utils::hexToBytes(chunk.substr(0, charsToRead)).end());
+            // one temporary: begin() and end() of two different temporaries was undefined behaviour
+            auto bytes = Utils::hexToBytes(chunk.substr(0, charsToRead));
+            result.insert(result.end(), bytes.begin(), bytes.end());
         }
         
         return result;
@@ -266,17 +294,16 @@ bool TypeDecoder::isDynamicType(const std::string& type) {
 }
 
 std::pair<std::string, size_t> TypeDecoder::parseArrayType(const std::string& type) {
-    std::regex arrayRegex("^(.+)\\[([0-9]*)\\]$");
-    std::smatch match;
-    
-    if (std::regex_match(type, match, arrayRegex)) {
-        std::string elementType = match[1].str();
-        std::string lengthStr = match[2].str();
-        size_t length = lengthStr.empty() ? 0 : std::stoul(lengthStr);
-        return {elementType, length};
+    // "<element>[<n>]" or "<element>[]" (outermost dimension), else {"", 0}
+    if (type.size() < 3 || type.back() != ']') return {"", 0};
+    size_t open = type.rfind('[');
+    if (open == std::string::npos || open == 0) return {"", 0};
+    size_t length = 0;
+    for (size_t i = open + 1; i + 1 < type.size(); ++i) {
+        if (type[i] < '0' || type[i] > '9') return {"", 0};
+        length = length * 10 + static_cast<size_t>(type[i] - '0');
     }
-    
-    return {"", 0};
+    return {type.substr(0, open), length};
 }
 
 } // namespace ethereum_decoder

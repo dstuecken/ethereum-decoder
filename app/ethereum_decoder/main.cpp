@@ -68,24 +68,21 @@ namespace ethereum_decoder {
 
         decodedLog->eventName = event->name;
         decodedLog->eventSignature = event->signature;
+        decodedLog->eventSignatureText = event->signatureText;
 
-        std::vector<ABIInput> indexedInputs;
-        std::vector<ABIInput> nonIndexedInputs;
-
-        for (const auto &input: event->inputs) {
-            if (input.indexed) {
-                indexedInputs.push_back(input);
-            } else {
-                nonIndexedInputs.push_back(input);
-            }
+        // A log matches an event only if it carries one topic per indexed parameter (e.g. ERC-20 and
+        // ERC-721 Transfer share topic0 but differ in the number of indexed parameters)
+        if (log.topics.size() - 1 != event->indexedInputs.size()) {
+            throw std::runtime_error("Log has " + std::to_string(log.topics.size() - 1) + " indexed topics, event " +
+                                     event->name + " expects " + std::to_string(event->indexedInputs.size()));
         }
 
         std::vector<DecodedParam> indexedParams = decodeTopics(
             std::vector<Hash>(log.topics.begin() + 1, log.topics.end()),
-            indexedInputs
+            event->indexedInputs
         );
 
-        std::vector<DecodedParam> dataParams = decodeData(log.data, nonIndexedInputs);
+        std::vector<DecodedParam> dataParams = decodeData(log.data, event->dataInputs, event->dataTypes);
 
         size_t indexedIdx = 0;
         size_t nonIndexedIdx = 0;
@@ -93,11 +90,11 @@ namespace ethereum_decoder {
         for (const auto &input: event->inputs) {
             if (input.indexed) {
                 if (indexedIdx < indexedParams.size()) {
-                    decodedLog->params.push_back(indexedParams[indexedIdx++]);
+                    decodedLog->params.push_back(std::move(indexedParams[indexedIdx++]));
                 }
             } else {
                 if (nonIndexedIdx < dataParams.size()) {
-                    decodedLog->params.push_back(dataParams[nonIndexedIdx++]);
+                    decodedLog->params.push_back(std::move(dataParams[nonIndexedIdx++]));
                 }
             }
         }
@@ -144,16 +141,12 @@ namespace ethereum_decoder {
     }
 
     std::vector<DecodedParam> EthereumDecoder::decodeData(const std::string &data,
-                                                     const std::vector<ABIInput> &inputs) {
+                                                     const std::vector<ABIInput> &inputs,
+                                                     const std::vector<std::string> &types) {
         std::vector<DecodedParam> params;
 
         if (inputs.empty() || data.empty() || data == "0x") {
             return params;
-        }
-
-        std::vector<std::string> types;
-        for (const auto &input: inputs) {
-            types.push_back(input.type);
         }
 
         std::vector<DecodedValue> values = TypeDecoder::decodeValues(types, data);
@@ -162,8 +155,8 @@ namespace ethereum_decoder {
             DecodedParam param;
             param.name = inputs[i].name;
             param.type = inputs[i].type;
-            param.value = values[i];
-            params.push_back(param);
+            param.value = std::move(values[i]);
+            params.push_back(std::move(param));
         }
 
         return params;
