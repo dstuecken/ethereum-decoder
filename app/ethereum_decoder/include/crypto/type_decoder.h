@@ -43,6 +43,13 @@ private:
     static std::string removeHexPrefix(const std::string& hex);
     static bool isDynamicType(const std::string& type);
     static std::pair<std::string, size_t> parseArrayType(const std::string& type);
+
+    // Tuples "(t1,t2,...)", arrays of tuples and nested arrays, rendered as compact JSON
+    static bool needsJsonDecoding(const std::string& type);
+    static size_t headWords(const std::string& type);
+    static void appendJsonAt(const std::string& type, const std::string& hexData, size_t pos, std::string& out, int depth);
+    static void appendJsonSequence(const std::vector<std::string>* types, const std::string* repeated, size_t count,
+                                   const std::string& hexData, size_t base, std::string& out, int depth);
 };
 
 } // namespace ethereum_decoder

@@ -27,6 +27,8 @@ nlohmann::json JsonDecoder::decodedValueToJson(const DecodedValue& value) {
                 return nlohmann::json(val);
             } else if constexpr (std::is_same_v<T, std::map<std::string, std::string>>) {
                 return nlohmann::json(val);
+            } else if constexpr (std::is_same_v<T, RawJson>) {
+                return nlohmann::json::parse(val.json);
             } else {
                 return "unknown_type";
             }
@@ -188,6 +190,8 @@ void appendCompactValue(std::string& out, const std::string& type, const Decoded
             else appendJsonString(out, (*arr)[k]);
         }
         out += ']';
+    } else if (const auto* raw = std::get_if<RawJson>(&value)) {
+        out += raw->json;
     } else if (const auto* m = std::get_if<std::map<std::string, std::string>>(&value)) {
         out += '{';
         bool first = true;
@@ -205,6 +209,14 @@ void appendCompactValue(std::string& out, const std::string& type, const Decoded
 }
 
 }  // namespace
+
+void JsonDecoder::appendJsonString(std::string& out, const std::string& s) {
+    ::ethereum_decoder::appendJsonString(out, s);
+}
+
+void JsonDecoder::appendJsonInteger(std::string& out, const std::string& decimal) {
+    ::ethereum_decoder::appendJsonInteger(out, decimal);
+}
 
 std::string JsonDecoder::decodedLogToCompactJson(const DecodedLog& log) {
     std::string out;

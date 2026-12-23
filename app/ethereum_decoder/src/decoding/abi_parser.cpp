@@ -27,7 +27,8 @@ std::unique_ptr<ABI> ABIParser::parseFromString(const std::string& jsonStr) {
                         event.indexedInputs.push_back(input);
                     } else {
                         event.dataInputs.push_back(input);
-                        event.dataTypes.push_back(input.type);
+                        // canonical form: tuples become "(t1,t2,...)" so the decoder sees their components
+                        event.dataTypes.push_back(getCanonicalType(input));
                     }
                 }
                 

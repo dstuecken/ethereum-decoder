@@ -17,6 +17,10 @@ public:
     // survives JavaScript and most JSON parsers; unnamed parameters are called arg<N>.
     // Invalid UTF-8 in decoded strings is replaced by U+FFFD so the output is always valid JSON.
     static std::string decodedLogToCompactJson(const DecodedLog& log);
+
+    // Building blocks of the compact format (also used to render tuples while decoding)
+    static void appendJsonString(std::string& out, const std::string& s);
+    static void appendJsonInteger(std::string& out, const std::string& decimal);
 };
 
 } // namespace ethereum_decoder

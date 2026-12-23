@@ -1,3 +1,4 @@
+#include "../include/json/json_decoder.h"
 #include "../include/crypto/type_decoder.h"
 #include "../include/utils.h"
 #include <algorithm>
@@ -48,6 +49,17 @@ DecodedValue TypeDecoder::decodeValue(const std::string& type, const std::string
     const bool prefixed = hexData.size() >= 2 && hexData[0] == '0' && (hexData[1] == 'x' || hexData[1] == 'X');
     if (prefixed) stripped = hexData.substr(2);
     const std::string& cleanData = prefixed ? stripped : hexData;
+
+    // Tuples, arrays of tuples and nested arrays: rendered as JSON. A dynamic value is decoded at its tail
+    // position (offset points there); a static one in place, consuming its head words.
+    if (needsJsonDecoding(type)) {
+        RawJson raw;
+        appendJsonAt(type, cleanData, offset, raw.json, 0);
+        if (!isDynamicType(type)) {
+            offset += 64 * headWords(type);
+        }
+        return raw;
+    }
     
     // Handle arrays first: "uint256[]" also starts with "uint"
     if (!type.empty() && type.back() == ']') {
@@ -323,20 +335,153 @@ std::string TypeDecoder::removeHexPrefix(const std::string& hex) {
     return Utils::removeHexPrefix(hex);
 }
 
+namespace {
+bool isTupleType(const std::string& t) {
+    return t.size() >= 2 && t.front() == '(' && t.back() == ')';
+}
+
+// "(a,b,(c,d)[])" -> {"a", "b", "(c,d)[]"}
+std::vector<std::string> tupleComponents(const std::string& t) {
+    std::vector<std::string> out;
+    int depth = 0;
+    size_t start = 1;
+    for (size_t i = 1; i + 1 < t.size(); ++i) {
+        char c = t[i];
+        if (c == '(' || c == '[') ++depth;
+        else if (c == ')' || c == ']') --depth;
+        else if (c == ',' && depth == 0) {
+            out.push_back(t.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    if (t.size() > 2) out.push_back(t.substr(start, t.size() - 1 - start));
+    return out;
+}
+
+size_t readOffset(const std::string& word) {
+    if (word.find_first_not_of('0') < 48) {
+        throw std::runtime_error("Offset or length out of range");
+    }
+    return std::stoull(word, nullptr, 16);
+}
+}  // namespace
+
 bool TypeDecoder::isDynamicType(const std::string& type) {
-    // Dynamic types: bytes, string, T[] (dynamic arrays), and dynamic tuples
+    // bytes, string, T[], T[k] with a dynamic T, and tuples with a dynamic component
     if (type == "bytes" || type == "string") {
         return true;
     }
-    
-    // Check for dynamic array (ends with [])
-    if (type.length() >= 2 && type.substr(type.length() - 2) == "[]") {
-        return true;
+    if (!type.empty() && type.back() == ']') {
+        auto [element, length] = parseArrayType(type);
+        if (element.empty()) return false;
+        if (type.size() >= 2 && type[type.size() - 2] == '[') return true;  // T[]
+        return isDynamicType(element);
     }
-    
-    // Tuples containing dynamic types would also be dynamic, but we'll handle that separately
-    
+    if (isTupleType(type)) {
+        for (const auto& c : tupleComponents(type)) {
+            if (isDynamicType(c)) return true;
+        }
+    }
     return false;
+}
+
+bool TypeDecoder::needsJsonDecoding(const std::string& type) {
+    if (isTupleType(type)) return true;
+    if (type.empty() || type.back() != ']') return false;
+    auto [element, length] = parseArrayType(type);
+    return !element.empty() && (element.back() == ']' || element.back() == ')');
+}
+
+size_t TypeDecoder::headWords(const std::string& type) {
+    // words a value takes in the head of its enclosing tuple: one (an offset) for dynamic types
+    if (isDynamicType(type)) return 1;
+    if (isTupleType(type)) {
+        size_t n = 0;
+        for (const auto& c : tupleComponents(type)) n += headWords(c);
+        return n;
+    }
+    if (!type.empty() && type.back() == ']') {
+        auto [element, length] = parseArrayType(type);
+        return length * headWords(element);
+    }
+    return 1;
+}
+
+void TypeDecoder::appendJsonSequence(const std::vector<std::string>* types, const std::string* repeated, size_t count,
+                                     const std::string& hexData, size_t base, std::string& out, int depth) {
+    // ABI encoding of (t1, ..., tn) starting at base: heads in order, dynamic heads are offsets from base
+    out += '[';
+    size_t head = base;
+    for (size_t i = 0; i < count; ++i) {
+        const std::string& t = types ? (*types)[i] : *repeated;
+        if (i) out += ',';
+        if (isDynamicType(t)) {
+            size_t p = head;
+            size_t rel = readOffset(readBytes32(hexData, p));
+            if (rel > hexData.size() / 2) {
+                throw std::runtime_error("Offset exceeds the data");
+            }
+            appendJsonAt(t, hexData, base + rel * 2, out, depth + 1);
+            head += 64;
+        } else {
+            appendJsonAt(t, hexData, head, out, depth + 1);
+            head += 64 * headWords(t);
+        }
+    }
+    out += ']';
+}
+
+void TypeDecoder::appendJsonAt(const std::string& type, const std::string& hexData, size_t pos, std::string& out, int depth) {
+    static const char* HEX = "0123456789abcdef";
+    if (depth > 32) {
+        throw std::runtime_error("Type nesting too deep: " + type);
+    }
+    if (pos > hexData.size()) {
+        throw std::runtime_error("Insufficient data");
+    }
+    if (isTupleType(type)) {
+        const auto components = tupleComponents(type);
+        appendJsonSequence(&components, nullptr, components.size(), hexData, pos, out, depth);
+        return;
+    }
+    if (!type.empty() && type.back() == ']') {
+        auto [element, length] = parseArrayType(type);
+        if (element.empty()) {
+            throw std::runtime_error("Unsupported type: " + type);
+        }
+        size_t base = pos;
+        if (type[type.size() - 2] == '[') {  // T[]: length word, then the elements
+            length = readOffset(readBytes32(hexData, base));
+        }
+        // every element takes at least one word
+        if (length > (hexData.size() - std::min(base, hexData.size())) / 64) {
+            throw std::runtime_error("Array length exceeds the data");
+        }
+        appendJsonSequence(nullptr, &element, length, hexData, base, out, depth);
+        return;
+    }
+    size_t p = pos;
+    if (type == "address") {
+        JsonDecoder::appendJsonString(out, decodeAddress(hexData, p));
+    } else if (type.compare(0, 4, "uint") == 0) {
+        JsonDecoder::appendJsonInteger(out, decodeUint256(hexData, p));
+    } else if (type.compare(0, 3, "int") == 0) {
+        JsonDecoder::appendJsonInteger(out, decodeInt256(hexData, p));
+    } else if (type == "bool") {
+        out += decodeBool(hexData, p) ? "true" : "false";
+    } else if (type == "string") {
+        JsonDecoder::appendJsonString(out, decodeString(hexData, p));
+    } else if (type == "bytes" || fixedBytesLength(type)) {
+        auto bytes = decodeBytes(hexData, p, type == "bytes" ? 0 : fixedBytesLength(type));
+        out += "\"0x";
+        for (uint8_t x : bytes) {
+            out += HEX[x >> 4];
+            out += HEX[x & 15];
+        }
+        out += '"';
+    } else {
+        throw std::runtime_error("Unsupported type: " + type);
+    }
 }
 
 std::pair<std::string, size_t> TypeDecoder::parseArrayType(const std::string& type) {

@@ -44,6 +44,12 @@ struct LogEntry {
     std::string data;  // Hex string
 };
 
+// A value already rendered as compact JSON: tuples (structs), arrays of tuples and nested arrays, as
+// positional JSON arrays with the same number rules as JsonDecoder::decodedLogToCompactJson.
+struct RawJson {
+    std::string json;
+};
+
 using DecodedValue = std::variant<
     std::string,
     uint64_t,
@@ -51,7 +57,8 @@ using DecodedValue = std::variant<
     bool,
     std::vector<uint8_t>,
     std::vector<std::string>,
-    std::map<std::string, std::string>
+    std::map<std::string, std::string>,
+    RawJson
 >;
 
 struct DecodedParam {

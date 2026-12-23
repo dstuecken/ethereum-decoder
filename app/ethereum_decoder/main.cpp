@@ -125,8 +125,9 @@ namespace ethereum_decoder {
             param.name = inputs[i].name;
             param.type = inputs[i].type;
 
+            // dynamic types, arrays and tuples are stored as the keccak256 hash of their encoding
             if (inputs[i].type == "string" || inputs[i].type == "bytes" ||
-                inputs[i].type.find("[") != std::string::npos) {
+                inputs[i].type.find("[") != std::string::npos || inputs[i].type.compare(0, 5, "tuple") == 0) {
                 param.value = topics[i];
             } else {
                 size_t offset = 0;
