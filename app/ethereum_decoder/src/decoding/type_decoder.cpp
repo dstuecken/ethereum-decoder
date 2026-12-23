@@ -6,6 +6,29 @@
 namespace ethereum_decoder {
 
 namespace {
+// Read budget in 32-byte words for the payload being decoded (0 = unlimited). Every read goes through
+// readBytes32, so this caps the total work of one decodeValues call at a small multiple of the payload,
+// however array offsets and length words are arranged (overlapping or nested dynamic data included).
+thread_local size_t g_wordBudget = 0;
+thread_local bool g_budgetActive = false;
+
+struct ReadBudget {
+    explicit ReadBudget(size_t payloadHexChars) : outer(g_budgetActive), saved(g_wordBudget) {
+        if (!outer) {
+            g_budgetActive = true;
+            g_wordBudget = 4 * (payloadHexChars / 64) + 16;
+        }
+    }
+    ~ReadBudget() {
+        if (!outer) {
+            g_budgetActive = false;
+            g_wordBudget = saved;
+        }
+    }
+    bool outer;
+    size_t saved;
+};
+
 // "bytes<N>" with 1 <= N <= 32 -> N, else 0 (replaces a std::regex built on every call)
 size_t fixedBytesLength(const std::string& type) {
     if (type.size() <= 5 || type.compare(0, 5, "bytes") != 0) return 0;
@@ -94,6 +117,7 @@ DecodedValue TypeDecoder::decodeValue(const std::string& type, const std::string
 std::vector<DecodedValue> TypeDecoder::decodeValues(const std::vector<std::string>& types, const std::string& hexData) {
     std::vector<DecodedValue> values(types.size()); // Pre-allocate with correct size
     std::string cleanData = Utils::removeHexPrefix(hexData);
+    ReadBudget budget(cleanData.size());
     size_t offset = 0;
     
     // First pass: decode static types and collect dynamic offsets
@@ -278,6 +302,12 @@ std::vector<DecodedValue> TypeDecoder::decodeArray(const std::string& elementTyp
 std::string TypeDecoder::readBytes32(const std::string& hexData, size_t& offset) {
     if (offset + 64 > hexData.length()) {
         throw std::runtime_error("Insufficient data to read 32 bytes");
+    }
+    if (g_budgetActive) {
+        if (g_wordBudget == 0) {
+            throw std::runtime_error("Decoding reads more data than the payload holds (overlapping or repeated offsets)");
+        }
+        --g_wordBudget;
     }
     
     std::string bytes32 = hexData.substr(offset, 64);
