@@ -358,6 +358,17 @@ std::vector<std::string> tupleComponents(const std::string& t) {
     return out;
 }
 
+// every visited tuple component / array element costs one word of the read budget, so the work stays
+// bounded by the payload even for elements that read nothing themselves
+void chargeElement() {
+    if (g_budgetActive) {
+        if (g_wordBudget == 0) {
+            throw std::runtime_error("Decoding visits more elements than the payload holds");
+        }
+        --g_wordBudget;
+    }
+}
+
 size_t readOffset(const std::string& word) {
     if (word.find_first_not_of('0') < 48) {
         throw std::runtime_error("Offset or length out of range");
@@ -402,7 +413,11 @@ size_t TypeDecoder::headWords(const std::string& type) {
     }
     if (!type.empty() && type.back() == ']') {
         auto [element, length] = parseArrayType(type);
-        return length * headWords(element);
+        const size_t w = headWords(element);
+        if (w != 0 && length > (size_t(1) << 40) / w) {
+            throw std::runtime_error("Fixed array type too large: " + type);
+        }
+        return length * w;
     }
     return 1;
 }
@@ -414,6 +429,7 @@ void TypeDecoder::appendJsonSequence(const std::vector<std::string>* types, cons
     size_t head = base;
     for (size_t i = 0; i < count; ++i) {
         const std::string& t = types ? (*types)[i] : *repeated;
+        chargeElement();
         if (i) out += ',';
         if (isDynamicType(t)) {
             size_t p = head;
@@ -441,6 +457,9 @@ void TypeDecoder::appendJsonAt(const std::string& type, const std::string& hexDa
     }
     if (isTupleType(type)) {
         const auto components = tupleComponents(type);
+        if (components.empty()) {
+            throw std::runtime_error("Empty tuple type");  // not valid Solidity; zero-width elements
+        }
         appendJsonSequence(&components, nullptr, components.size(), hexData, pos, out, depth);
         return;
     }
@@ -450,11 +469,16 @@ void TypeDecoder::appendJsonAt(const std::string& type, const std::string& hexDa
             throw std::runtime_error("Unsupported type: " + type);
         }
         size_t base = pos;
-        if (type[type.size() - 2] == '[') {  // T[]: length word, then the elements
+        const bool dynamicLength = type[type.size() - 2] == '[';
+        if (dynamicLength) {  // T[]: length word, then the elements
             length = readOffset(readBytes32(hexData, base));
+        } else if (length == 0) {
+            throw std::runtime_error("Zero-length fixed array type: " + type);
         }
-        // every element takes at least one word
-        if (length > (hexData.size() - std::min(base, hexData.size())) / 64) {
+        // every element takes at least one head word (static elements headWords(element) words)
+        const size_t remaining = (hexData.size() - std::min(base, hexData.size())) / 64;
+        const size_t width = isDynamicType(element) ? 1 : headWords(element);
+        if (width == 0 || length > remaining / width) {
             throw std::runtime_error("Array length exceeds the data");
         }
         appendJsonSequence(nullptr, &element, length, hexData, base, out, depth);

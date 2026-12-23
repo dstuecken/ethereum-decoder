@@ -34,6 +34,7 @@ private:
     
     // Create canonical type string for signature
     std::string getCanonicalType(const ABIInput& input);
+    bool typesWithinLimits(const ABIEvent& event);
 };
 
 } // namespace ethereum_decoder

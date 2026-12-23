@@ -8,8 +8,29 @@
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <sstream>
+#include <algorithm>
 
 namespace ethereum_decoder {
+
+namespace {
+// The decoder recurses over array/tuple nesting, so bound it (Solidity code never comes close)
+bool typeWithinLimits(const std::string& canonical) {
+    // recursion depth is at most the number of tuple and array levels on a path: bound their total
+    if (canonical.size() > 4096) return false;
+    size_t levels = 0;
+    for (char c : canonical) {
+        if (c == '(' || c == '[') ++levels;
+    }
+    return levels <= 256;
+}
+}  // namespace
+
+bool ABIParser::typesWithinLimits(const ABIEvent& event) {
+    for (const auto& input : event.inputs) {
+        if (!typeWithinLimits(getCanonicalType(input))) return false;
+    }
+    return true;
+}
 
 std::unique_ptr<ABI> ABIParser::parseFromString(const std::string& jsonStr) {
     auto abi = std::make_unique<ABI>();
@@ -20,6 +41,9 @@ std::unique_ptr<ABI> ABIParser::parseFromString(const std::string& jsonStr) {
         for (const auto& item : abiJson) {
             if (item["type"] == "event") {
                 ABIEvent event = parseEvent(item);
+                if (!typesWithinLimits(event)) {
+                    continue;  // absurdly nested or long types: skip the event, keep the rest of the ABI
+                }
                 event.signature = computeEventSignature(event);
                 event.signatureText = computeEventSignatureText(event);
                 for (const auto& input : event.inputs) {
