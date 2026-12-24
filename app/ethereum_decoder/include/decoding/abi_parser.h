@@ -24,13 +24,17 @@ private:
     ABIEvent parseEvent(const nlohmann::json& eventJson);
     
     // Helper to parse input/output parameters
-    ABIInput parseInput(const nlohmann::json& inputJson);
+    ABIInput parseInput(const nlohmann::json& inputJson, int depth = 0);
     
     // Compute event signature hash
     std::string computeEventSignature(const ABIEvent& event);
+
+    // Canonical "Name(type1,type2)" text the hash is computed from
+    std::string computeEventSignatureText(const ABIEvent& event);
     
     // Create canonical type string for signature
     std::string getCanonicalType(const ABIInput& input);
+    bool typesWithinLimits(const ABIEvent& event);
 };
 
 } // namespace ethereum_decoder

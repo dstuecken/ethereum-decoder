@@ -20,6 +20,7 @@
 #include <set>
 #include <chrono>
 #include <sstream>
+#include <unordered_map>
 
 namespace decode_clickhouse
 {
@@ -111,7 +112,9 @@ namespace decode_clickhouse
             spdlog::info("Logs page size: {}", args.logsPageSize);
 
             decode_clickhouse::ClickHouseClient clickhouseClient(args.config);
-            decode_clickhouse::ClickHouseEthereum ethereum(clickhouseClient);
+            decode_clickhouse::ClickHouseEthereum ethereum = args.sqlConfigDir.empty()
+                ? decode_clickhouse::ClickHouseEthereum(clickhouseClient)
+                : decode_clickhouse::ClickHouseEthereum(clickhouseClient, args.sqlConfigDir);
 
             // Configure page size from command line arguments
             ethereum.getQueryConfig().setPageSize(args.logsPageSize);
@@ -125,9 +128,7 @@ namespace decode_clickhouse
 
                 if (!args.sqlConfigDir.empty())
                 {
-                    // Note: loadSQLConfig may not be available - commenting for now
-                    // ethereum.loadSQLConfig(args.sqlConfigDir);
-                    spdlog::info("SQL config directory specified: {}", args.sqlConfigDir);
+                    spdlog::info("SQL config loaded from: {}", args.sqlConfigDir);
                 }
 
                 spdlog::info("- Connected to ClickHouse successfully");
@@ -144,17 +145,24 @@ namespace decode_clickhouse
 
             std::vector<std::unique_ptr<decode_clickhouse::DatabaseWriter>> writers;
 
-            // Create file writer - ParquetDatabaseWriter handles both Parquet and JSON output
+            // File output (Parquet or JSON, one file per block) unless --no-files
             size_t batchSize = 1000 * static_cast<size_t>(args.parallelWorkers);
-            auto fileWriter = std::make_unique<decode_clickhouse::ParquetDatabaseWriter>(
-                args.outputDir, batchSize, args.useJsonOutput);
-            writers.push_back(std::move(fileWriter));
-
-            if (args.insertDecodedLogs)
+            if (args.writeFiles)
             {
-                auto ethereumPtr = std::make_shared<decode_clickhouse::ClickHouseEthereum>(ethereum);
-                writers.push_back(std::make_unique<decode_clickhouse::ClickhouseWriter>(ethereumPtr));
+                writers.push_back(std::make_unique<decode_clickhouse::ParquetDatabaseWriter>(
+                    args.outputDir, batchSize, args.useJsonOutput));
             }
+
+            // ClickHouse output: one batched insert per page (native block insert unless config.json says otherwise)
+            std::atomic<size_t> totalInserted{0};
+            std::atomic<size_t> totalInsertFailed{0};
+
+            // Parsed decoders survive across pages; nullptr marks an address without a (usable) ABI
+            std::unordered_map<std::string, std::shared_ptr<ethereum_decoder::EthereumDecoder>> decoderCache;
+            // contracts with the same ABI text (factory-made pools, tokens, ...) share one parsed decoder
+            std::unordered_map<std::string, std::shared_ptr<ethereum_decoder::EthereumDecoder>> decoderByAbi;
+            std::unordered_map<std::string, std::string> abiNameCache;
+            std::atomic<size_t> abiFetchFailures{0};
 
             std::atomic<size_t> totalProcessedLogs{0};
             std::atomic<size_t> totalDecodedLogs{0};
@@ -193,15 +201,53 @@ namespace decode_clickhouse
                     logsByContract[log.address].push_back(&log);
                 }
 
-                // Fetch ABIs for all contracts in this page batch
-                std::vector<std::string> contractAddresses;
+                // Fetch and parse ABIs only for addresses not seen on an earlier page
+                std::vector<std::string> newAddresses;
                 for (const auto& [address, logs] : logsByContract)
                 {
-                    contractAddresses.push_back(address);
+                    if (!decoderCache.count(address)) newAddresses.push_back(address);
                 }
-
-                auto contractABIs = ethereum.getBatchContractABI(contractAddresses);
-                spdlog::debug("Fetched ABIs for {} out of {} contracts", contractABIs.size(), contractAddresses.size());
+                if (!newAddresses.empty())
+                {
+                    std::map<std::string, decode_clickhouse::ContractABI> contractABIs;
+                    const bool fetched = ethereum.getBatchContractABI(newAddresses, contractABIs);
+                    if (!fetched)
+                    {
+                        // keep going with what was found, but don't remember the misses: a failed lookup is not
+                        // "no ABI", and the run must not report success
+                        ++abiFetchFailures;
+                    }
+                    ethereum_decoder::ABIParser abiParser;
+                    for (const auto& address : newAddresses)
+                    {
+                        std::shared_ptr<ethereum_decoder::EthereumDecoder> decoder;
+                        auto found = contractABIs.find(address);
+                        if (found != contractABIs.end())
+                        {
+                            try
+                            {
+                                auto shared = decoderByAbi.find(found->second.abi);
+                                if (shared != decoderByAbi.end())
+                                {
+                                    decoder = shared->second;
+                                }
+                                else
+                                {
+                                    decoder = std::make_shared<ethereum_decoder::EthereumDecoder>(
+                                        abiParser.parseFromString(found->second.abi));
+                                    decoderByAbi.emplace(found->second.abi, decoder);
+                                }
+                                abiNameCache[address] = found->second.name;
+                            }
+                            catch (const std::exception& e)
+                            {
+                                spdlog::error("Failed to parse ABI for contract {}: {}", address, e.what());
+                            }
+                        }
+                        if (decoder || fetched) decoderCache[address] = decoder;
+                    }
+                    spdlog::debug("Fetched ABIs for {} new contracts ({} cached)", newAddresses.size(), decoderCache.size());
+                }
 
                 std::atomic<size_t> pageProcessedCount{0};
                 std::atomic<size_t> pageDecodedCount{0};
@@ -211,12 +257,24 @@ namespace decode_clickhouse
                 std::map<uint64_t, std::vector<ethereum_decoder::DecodedLogRecord>> decodedLogsByBlock;
                 std::mutex decodedLogsMutex;
 
-                // Spawn workers, but limit them to max number of logs per contract to avoid idle threads
-                std::vector<std::thread> workers;
-                size_t numWorkers = std::min(static_cast<size_t>(args.parallelWorkers), logsByContract.size());
+                // Work items: the logs of one contract, large contracts split into slices so that a page
+                // dominated by a few busy contracts still keeps every worker busy
+                constexpr size_t SLICE = 4096;
+                std::vector<std::pair<const std::string*, std::vector<decode_clickhouse::LogRecord*>>> workItems;
+                for (auto& [address, logs] : logsByContract)
+                {
+                    for (size_t from = 0; from < logs.size(); from += SLICE)
+                    {
+                        workItems.emplace_back(&address, std::vector<decode_clickhouse::LogRecord*>(
+                            logs.begin() + from, logs.begin() + std::min(logs.size(), from + SLICE)));
+                    }
+                }
 
-                auto contractIterator = logsByContract.begin();
-                std::mutex contractMutex;
+                // Spawn workers, but no more than there are work items
+                std::vector<std::thread> workers;
+                size_t numWorkers = std::min(static_cast<size_t>(args.parallelWorkers), workItems.size());
+
+                std::atomic<size_t> nextItem{0};
 
                 for (size_t workerId = 0; workerId < numWorkers; ++workerId)
                 {
@@ -224,26 +282,23 @@ namespace decode_clickhouse
                     {
                         while (true)
                         {
-                            std::string contractAddress;
-                            std::vector<decode_clickhouse::LogRecord*> contractLogs;
-
+                            const size_t item = nextItem.fetch_add(1);
+                            if (item >= workItems.size())
                             {
-                                std::lock_guard<std::mutex> lock(contractMutex);
-                                if (contractIterator == logsByContract.end())
-                                {
-                                    break;
-                                }
-                                contractAddress = contractIterator->first;
-                                contractLogs = contractIterator->second;
-                                ++contractIterator;
+                                break;
                             }
+                            const std::string& contractAddress = *workItems[item].first;
+                            const auto& contractLogs = workItems[item].second;
+                            std::vector<ethereum_decoder::DecodedLogRecord> itemDecoded;
 
                             // Increment active worker count
                             ++activeWorkerCount;
 
                             // Check if we have ABI for this contract
-                            auto contractABI = contractABIs.find(contractAddress);
-                            if (contractABI == contractABIs.end())
+                            auto cached = decoderCache.find(contractAddress);
+                            ethereum_decoder::EthereumDecoder* decoderPtr =
+                                cached == decoderCache.end() ? nullptr : cached->second.get();
+                            if (!decoderPtr)
                             {
                                 spdlog::debug("No ABI found for contract {}, skipping {} logs",
                                               contractAddress, contractLogs.size());
@@ -251,14 +306,13 @@ namespace decode_clickhouse
                                 --activeWorkerCount; // Decrement before continuing
                                 continue;
                             }
-
-                            ethereum_decoder::ABIParser abiParser;
+                            static const std::string noName;
+                            auto nameIt = abiNameCache.find(contractAddress);  // read-only: workers run concurrently
+                            const std::string& abiName = nameIt == abiNameCache.end() ? noName : nameIt->second;
 
                             try
                             {
-                                // Parse ABI from ClickHouse data
-                                auto abi = abiParser.parseFromString(contractABI->second.abi);
-                                ethereum_decoder::EthereumDecoder decoder(std::move(abi));
+                                ethereum_decoder::EthereumDecoder& decoder = *decoderPtr;
                                 ethereum_decoder::JsonDecoder jsonDecoder;
 
                                 for (auto* logPtr : contractLogs)
@@ -276,15 +330,15 @@ namespace decode_clickhouse
 
                                     try
                                     {
-                                        auto decodedLogs = decoder.decodeLogs({logEntry});
-                                        if (decodedLogs.empty())
+                                        auto decodedLog = decoder.decodeLog(logEntry);
+                                        // eventSignatureText is empty when the ABI has no event for this topic0 and the
+                                        // library fell back to its built-in Transfer/Approval or UnknownEvent output
+                                        if (!decodedLog || (args.onlyAbiEvents && decodedLog->eventSignatureText.empty()))
                                         {
-                                            spdlog::debug("Decoder returned empty result for log at block {} index {}",
+                                            spdlog::debug("No matching ABI event for log at block {} index {}",
                                                           logPtr->blockNumber, logPtr->logIndex);
                                             continue;
                                         }
-
-                                        auto& decodedLog = decodedLogs[0];
 
                                         ethereum_decoder::DecodedLogRecord decodedLogRecord;
                                         decodedLogRecord.transactionHash = logPtr->transactionHash;
@@ -293,11 +347,21 @@ namespace decode_clickhouse
                                         decodedLogRecord.contractAddress = logPtr->address;
                                         decodedLogRecord.eventName = decodedLog->eventName;
                                         decodedLogRecord.eventSignature = decodedLog->eventSignature;
+                                        decodedLogRecord.signature = decodedLog->eventSignatureText;
+                                        decodedLogRecord.blockTimestamp = logPtr->blockTimestamp;
+                                        decodedLogRecord.txIndex = logPtr->txIndex;
+                                        decodedLogRecord.topics[0] = logPtr->topic0;
+                                        decodedLogRecord.topics[1] = logPtr->topic1;
+                                        decodedLogRecord.topics[2] = logPtr->topic2;
+                                        decodedLogRecord.topics[3] = logPtr->topic3;
+                                        decodedLogRecord.data = logPtr->data;
+                                        decodedLogRecord.abiName = abiName;
 
                                         try
                                         {
-                                            auto jsonResult = jsonDecoder.decodedLogToJson(*decodedLog);
-                                            decodedLogRecord.args = jsonResult.dump();
+                                            decodedLogRecord.args = args.compactArgs
+                                                ? ethereum_decoder::JsonDecoder::decodedLogToCompactJson(*decodedLog)
+                                                : jsonDecoder.decodedLogToJson(*decodedLog).dump();
                                         }
                                         catch (const std::exception& json_e)
                                         {
@@ -306,12 +370,8 @@ namespace decode_clickhouse
                                                 "\"}";
                                         }
 
-                                        // Collect decoded log in memory instead of writing immediately
-                                        {
-                                            std::lock_guard<std::mutex> lock(decodedLogsMutex);
-                                            decodedLogsByBlock[decodedLogRecord.blockNumber].
-                                                push_back(std::move(decodedLogRecord));
-                                        }
+                                        // Collect locally; merged into the page result once per work item
+                                        itemDecoded.push_back(std::move(decodedLogRecord));
 
                                         ++pageDecodedCount;
                                     }
@@ -324,10 +384,18 @@ namespace decode_clickhouse
                             }
                             catch (const std::exception& e)
                             {
-                                spdlog::error("Failed to parse ABI for contract {}: {}", contractAddress, e.what());
-                                pageProcessedCount += contractLogs.size();
+                                spdlog::error("Failed to decode logs of contract {}: {}", contractAddress, e.what());
                                 --activeWorkerCount; // Decrement before continuing
                                 continue;
+                            }
+
+                            if (!itemDecoded.empty())
+                            {
+                                std::lock_guard<std::mutex> lock(decodedLogsMutex);
+                                for (auto& record : itemDecoded)
+                                {
+                                    decodedLogsByBlock[record.blockNumber].push_back(std::move(record));
+                                }
                             }
 
                             // Decrement active worker count after processing
@@ -380,7 +448,7 @@ namespace decode_clickhouse
                 totalDecodedLogs += pageDecodedCount;
 
                 // Now write all collected decoded logs to files in parallel
-                if (!decodedLogsByBlock.empty())
+                if (!writers.empty() && !decodedLogsByBlock.empty())
                 {
                     progress.setStatus("Flushing");
                     spdlog::info(
@@ -458,6 +526,38 @@ namespace decode_clickhouse
                     spdlog::info("  ✓ Successfully wrote {} blocks to files", blocksWritten.load());
                 }
 
+                // ClickHouse: the whole page in batches of insertBatchSize rows
+                if (args.insertDecodedLogs && !decodedLogsByBlock.empty())
+                {
+                    progress.setStatus("Inserting");
+                    std::vector<ethereum_decoder::DecodedLogRecord> batch;
+                    batch.reserve(std::min(args.insertBatchSize, pageDecodedCount.load()));
+                    auto flushBatch = [&]()
+                    {
+                        if (batch.empty()) return;
+                        if (ethereum.insertDecodedLogs(batch))
+                        {
+                            totalInserted += batch.size();
+                        }
+                        else
+                        {
+                            totalInsertFailed += batch.size();
+                            spdlog::error("⚠ ClickHouse insert failed for {} decoded logs", batch.size());
+                        }
+                        batch.clear();
+                    };
+                    for (auto& [blockNum, blockLogs] : decodedLogsByBlock)
+                    {
+                        for (auto& record : blockLogs)
+                        {
+                            batch.push_back(std::move(record));
+                            if (batch.size() >= args.insertBatchSize) flushBatch();
+                        }
+                    }
+                    flushBatch();
+                    spdlog::info("  ✓ ClickHouse: {} decoded logs inserted so far", totalInserted.load());
+                }
+
                 size_t finalBlocksCount = 0;
                 {
                     std::lock_guard<std::mutex> lock(processedBlocksMutex);
@@ -474,7 +574,7 @@ namespace decode_clickhouse
                              pageNumber, pageProcessedCount.load(), pageDecodedCount.load(), decodeRate);
             };
 
-            ethereum.streamLogs(args.blockRange.start, args.blockRange.end, processPage);
+            const bool streamOk = ethereum.streamLogs(args.blockRange.start, args.blockRange.end, processPage);
 
             progress.setStatus("Streaming completed");
             size_t totalBlocksProcessed = 0;
@@ -514,13 +614,26 @@ namespace decode_clickhouse
                          totalProcessedLogs.load() - totalDecodedLogs.load());
             if (args.insertDecodedLogs)
             {
-                spdlog::info("  ClickHouse insertion: enabled (batched)");
+                spdlog::info("  ClickHouse insertion: {} inserted, {} failed", totalInserted.load(), totalInsertFailed.load());
             }
             else
             {
                 spdlog::info("  ClickHouse insertion: disabled (use --insert-decoded-logs to enable)");
             }
             spdlog::info("  Output directory: {}", args.outputDir);
+
+            // Machine-readable summary on stdout, and a failing exit code when work was lost,
+            // so scripts can retry the block range
+            std::cout << "\nprocessed=" << totalProcessedLogs.load() << " decoded=" << totalDecodedLogs.load()
+                      << " inserted=" << totalInserted.load() << " insert_failed=" << totalInsertFailed.load()
+                      << " stream_ok=" << (streamOk ? 1 : 0) << " abi_fetch_failed=" << abiFetchFailures.load() << std::endl;
+            if (!streamOk || totalInsertFailed > 0 || abiFetchFailures > 0)
+            {
+                spdlog::error("Incomplete run: stream_ok={} insert_failed={} abi_fetch_failed={}", streamOk,
+                              totalInsertFailed.load(), abiFetchFailures.load());
+                spdlog::shutdown();
+                return 2;
+            }
         }
         catch (const std::exception& e)
         {

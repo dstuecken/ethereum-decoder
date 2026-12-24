@@ -20,6 +20,7 @@ ClickHouseArgs DecodeClickhouseArgParser::parse(int argc, char *argv[]) {
         }
     }
 
+    bool passwordGiven = false;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
 
@@ -29,6 +30,7 @@ ClickHouseArgs DecodeClickhouseArgParser::parse(int argc, char *argv[]) {
             args.config.user = argv[++i];
         } else if (arg == "--password" && i + 1 < argc) {
             args.config.password = argv[++i];
+            passwordGiven = true;
         } else if (arg == "--database" && i + 1 < argc) {
             args.config.database = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
@@ -50,6 +52,26 @@ ClickHouseArgs DecodeClickhouseArgParser::parse(int argc, char *argv[]) {
             args.outputDir = argv[++i];
         } else if (arg == "--json") {
             args.useJsonOutput = true;
+        } else if (arg == "--timeout" && i + 1 < argc) {
+            args.config.timeoutSeconds = std::stoi(argv[++i]);
+            if (args.config.timeoutSeconds < 1) {
+                throw std::runtime_error("--timeout must be at least 1 second");
+            }
+        } else if (arg == "--no-files") {
+            args.writeFiles = false;
+        } else if (arg == "--only-abi-events") {
+            args.onlyAbiEvents = true;
+        } else if (arg == "--args-format" && i + 1 < argc) {
+            std::string format = argv[++i];
+            if (format != "compact" && format != "full") {
+                throw std::runtime_error("Invalid --args-format: " + format + ". Must be compact or full");
+            }
+            args.compactArgs = format == "compact";
+        } else if (arg == "--insert-batch-size" && i + 1 < argc) {
+            args.insertBatchSize = std::stoul(argv[++i]);
+            if (args.insertBatchSize < 1) {
+                throw std::runtime_error("--insert-batch-size must be at least 1");
+            }
         } else if (arg == "--log-level" && i + 1 < argc) {
             args.logLevel = argv[++i];
             // Validate log level
@@ -74,8 +96,9 @@ ClickHouseArgs DecodeClickhouseArgParser::parse(int argc, char *argv[]) {
     if (args.config.user.empty()) {
         throw std::runtime_error("--user is required");
     }
-    if (args.config.password.empty()) {
-        throw std::runtime_error("--password is required");
+    // an empty password is allowed (local servers often have none), but must be given: --password ''
+    if (!passwordGiven) {
+        throw std::runtime_error("--password is required (use --password '' for none)");
     }
     if (args.config.database.empty()) {
         throw std::runtime_error("--database is required");
@@ -92,7 +115,7 @@ void DecodeClickhouseArgParser::printUsage(const char *programName) const {
     std::cout << "\nRequired arguments:" << std::endl;
     std::cout << "  --host <hostname>       ClickHouse server hostname" << std::endl;
     std::cout << "  --user <username>       ClickHouse username" << std::endl;
-    std::cout << "  --password <password>   ClickHouse password" << std::endl;
+    std::cout << "  --password <password>   ClickHouse password ('' for none)" << std::endl;
     std::cout << "  --database <database>   ClickHouse database name" << std::endl;
     std::cout << "  --port <port>           ClickHouse server port (default: 8443, use 9440 for native SSL)" << std::endl;
     std::cout << "  --blockrange <range>    Block range to decode (e.g., 1-5000)" << std::endl;
@@ -103,6 +126,13 @@ void DecodeClickhouseArgParser::printUsage(const char *programName) const {
     std::cout << "  --sql-config-dir <dir>  Directory containing SQL config files (default: use built-in queries)" << std::endl;
     std::cout << "  --output-dir <dir>      Output directory for decoded logs (default: decoded_logs)" << std::endl;
     std::cout << "  --json                  Output in JSON format instead of Parquet (default: Parquet if available)" << std::endl;
+    std::cout << "  --timeout <seconds>     Socket send/receive timeout (default: 300)" << std::endl;
+    std::cout << "  --no-files              Do not write the per-block Parquet/JSON files (e.g. with --insert-decoded-logs)" << std::endl;
+    std::cout << "  --args-format <fmt>     full (default): event, parameters with types and raw log as JSON;" << std::endl;
+    std::cout << "                          compact: {\"param\": value}, integers above 2^53-1 as strings (much faster)" << std::endl;
+    std::cout << "  --insert-batch-size <n> Rows per ClickHouse insert (default: 100000)" << std::endl;
+    std::cout << "  --only-abi-events       Keep only logs matched to an event of the contract's ABI (drop the built-in" << std::endl;
+    std::cout << "                          Transfer/Approval fallback and UnknownEvent rows)" << std::endl;
     std::cout << "  --log-level <level>     Set log verbosity: debug, info, warning, error (default: info)" << std::endl;
     std::cout << "  --logs-page-size <size> Number of logs to fetch per page (default: 25000)" << std::endl;
     std::cout << "  --help, -h              Show this help message" << std::endl;

@@ -27,6 +27,10 @@ struct ClickHouseArgs {
     bool useJsonOutput = false;  // Default is parquet (if available), use --json to force JSON output
     std::string logLevel = "info";  // Default log level: debug, info, warning, error
     size_t logsPageSize = 25000;  // Default page size for fetching logs
+    bool writeFiles = true;  // --no-files: skip the per-block Parquet/JSON files
+    bool compactArgs = false;  // --args-format compact: {"param": value} instead of the full JSON document
+    size_t insertBatchSize = 100000;  // rows per ClickHouse insert
+    bool onlyAbiEvents = false;  // --only-abi-events: drop the generic Transfer/Approval/UnknownEvent fallback output
 };
 
 class DecodeClickhouseArgParser {

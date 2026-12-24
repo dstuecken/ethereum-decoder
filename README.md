@@ -8,10 +8,12 @@ It works for any contract and any event, not only token standards like ERC-20 or
 
 - Any event defined in a contract's ABI JSON, matched by its `topic0` signature hash
 - Indexed parameters (from topics) and non-indexed parameters (from data)
-- Solidity ABI types: `address`, `bool`, `uint<N>`/`int<N>`, `bytes<N>`, dynamic `bytes` and `string`, and fixed or dynamic arrays of `address`, integer and `string` values
+- Solidity ABI types: `address`, `bool`, `uint<N>`/`int<N>`, `bytes<N>`, dynamic `bytes` and `string`, and fixed or dynamic arrays of these
 - Proxy contracts: in `decode_clickhouse`, logs emitted by a proxy are decoded with its implementation's ABI when `IMPLEMENTATION_ADDRESS` is set
 
-Not supported yet: tuple (struct) parameters make the whole event fail to decode (`decode_clickhouse` counts it as skipped), and arrays of `bool` or `bytes` currently come back empty.
+- A log only matches an event when it has one topic per indexed parameter, so events that share a `topic0` but differ in indexing (ERC-20 and ERC-721 `Transfer`) are not confused
+
+Not supported yet: tuple (struct) parameters make the whole event fail to decode (`decode_clickhouse` counts it as skipped).
 
 ### Components
 
@@ -177,6 +179,27 @@ CREATE TABLE decoded_contracts (
 
 Logs whose contract has no ABI in `decoded_contracts` are skipped and counted in the summary. With `--insert-decoded-logs`, results are written to a `decoded_logs` table (`transactionHash`, `logIndex`, `contractAddress`, `eventName`, `eventSignature`, `signature`, `args`). Queries can be customised; see [Query Configuration](resources/docs/QUERY_CONFIG_USAGE.md).
 
+**Writing to your own table:** `decoded_logs` in `config.json` (in the `--sql-config-dir`) names the target table and maps its columns to record fields. Inserts are native-protocol block inserts (one per `--insert-batch-size` rows); `"insert_mode": "template"` brings back the old one-INSERT-per-log template from `decoded_logs_insert.sql`.
+
+```json
+{
+  "decoded_logs": {
+    "table": "mydb.logs_decoded",
+    "columns": {
+      "block_timestamp": "blockTimestamp", "block_number": "blockNumber", "tx_hash": "transactionHash",
+      "tx_index": "txIndex", "log_index": "logIndex", "contract_address": "contractAddress",
+      "topic0": "topic0", "topic1": "topic1", "topic2": "topic2", "topic3": "topic3", "data": "data",
+      "event_name": "eventName", "signature": "signature", "decoded_data": "args",
+      "abi_source": "abiName", "inserted_at": "insertedAt"
+    }
+  }
+}
+```
+
+Fields: `transactionHash`, `blockNumber`, `logIndex`, `contractAddress`, `eventName`, `eventSignature` (topic0 hash), `signature` (`Transfer(address,address,uint256)`), `args`, `topic0`..`topic3` (Nullable), `data`, `abiName` (`NAME` of the ABI row), `insertedAt` (DateTime64(3)), and, when the log query returns columns named `blockTimestamp`/`block_timestamp` and `txIndex`/`tx_index`, `blockTimestamp` (DateTime) and `txIndex`. ClickHouse converts compatible types on insert (for example into `UInt32` or `LowCardinality(String)` columns).
+
+**Paging:** the log query is paged by the last `(blockNumber, logIndex)` it returned (`{FIRST_PAGE}`, `{AFTER_BLOCK}`, `{AFTER_LOG_INDEX}` in `log_stream.sql`), so every page is a primary-key range read no matter how deep into the range it is. A custom query that still uses `{OFFSET}` keeps working with LIMIT/OFFSET paging. The next page is fetched while the current one is decoded, and parsed ABIs are cached for the whole run.
+
 **Basic Usage:**
 ```bash
 # Decode logs from ClickHouse and save to Parquet files
@@ -212,14 +235,25 @@ Logs whose contract has no ABI in `decoded_contracts` are skipped and counted in
   --blockrange 100000-500000 \
   --workers 16 \
   --insert-decoded-logs
+
+# Bulk backfill: ClickHouse only, compact args, large pages
+./bin/decode_clickhouse \
+  --host localhost --port 9000 --user default --password '' \
+  --database ethereum \
+  --blockrange 18000000-19000000 \
+  --workers 8 --logs-page-size 200000 \
+  --insert-decoded-logs --no-files --args-format compact --only-abi-events \
+  --sql-config-dir my_sql_config/
 ```
+
+The last line of stdout is a machine-readable summary (`processed=… decoded=… inserted=… insert_failed=… stream_ok=…`); the exit code is 2 when fetching stopped early or an insert failed, so scripts can retry the block range.
 
 **Command-Line Options:**
 
 **Required:**
 - `--host <hostname>`: ClickHouse server hostname
 - `--user <username>`: ClickHouse username
-- `--password <password>`: ClickHouse password (must not be empty)
+- `--password <password>`: ClickHouse password (`''` for none)
 - `--database <database>`: ClickHouse database name
 - `--blockrange <start-end>`: Block range to process (e.g., 1000-2000)
 
@@ -232,7 +266,12 @@ Logs whose contract has no ABI in `decoded_contracts` are skipped and counted in
 - `--json`: Force JSON output instead of Parquet
 - `--log-level <level>`: Logging verbosity: debug, info, warning, error (default: info)
 - `--log-file <path>`: Log file path (default: decode_clickhouse.log)
-- `--sql-config-dir <dir>`: Directory with custom SQL queries
+- `--sql-config-dir <dir>`: Directory with custom SQL queries and `config.json`
+- `--timeout <seconds>`: Socket send/receive timeout (default: 300; was a fixed 30, which a busy server can exceed while acknowledging a large insert)
+- `--no-files`: Do not write the per-block Parquet/JSON files (e.g. with `--insert-decoded-logs`)
+- `--args-format <full|compact>`: `full` (default) is the JSON document with event, typed parameters and raw log; `compact` is `{"param": value}` with integers up to 2^53-1 as numbers and larger ones as strings (about 4x faster to produce, 5x smaller)
+- `--insert-batch-size <n>`: Rows per ClickHouse insert (default: 100000)
+- `--only-abi-events`: Keep only logs matched to an event in the contract's ABI; drops the built-in `Transfer`/`Approval` fallback and `UnknownEvent` rows
 
 **Output Formats:**
 - **Parquet** (default if Apache Arrow available): One `.parquet` file per block
@@ -260,13 +299,22 @@ The project uses the following dependencies (automatically installed by `install
 
 ## Performance
 
-- **decode_log**: Instant decoding of individual logs
-- **decode_clickhouse**: 
-  - Processes thousands of logs per second
-  - Parallel processing with configurable workers
-  - Memory-efficient streaming (configurable batch sizes)
-  - Automatic chunking by block number
+Measured on an Apple Silicon laptop (`./make_bench_decode.sh`, one thread, mix of ERC-20 `Transfer`, Uniswap V3 `Swap` and an event with `string` and `uint256[]`):
 
+| | before | after |
+|---|---:|---:|
+| decode | 82k logs/s | 520k logs/s |
+| decode + full JSON | 48k logs/s | 96k logs/s |
+| decode + compact JSON | – | 400k logs/s |
+
+`decode_clickhouse` end to end (`--workers 8 --logs-page-size 500000 --insert-decoded-logs --no-files`), 6.8M real logs of which 4.3M decoded, local ClickHouse with the logs held in memory so the source read is not the bottleneck:
+
+| | before | after |
+|---|---:|---:|
+| `--args-format compact` | – | ≈530k logs/s (12.9 s) |
+| `--args-format full` | ≈3.3k logs/s | ≈370k logs/s (18.5 s) |
+
+Before, every decoded log was a separate `INSERT` statement and LIMIT/OFFSET paging got slower with every page. On disk-backed tables the run is bound by how fast ClickHouse reads the logs; decoding and inserting stay at the rates above.
 
 ## Testing
 

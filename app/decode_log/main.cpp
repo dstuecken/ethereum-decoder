@@ -37,7 +37,9 @@ void printDecodedLog(const ethereum_decoder::DecodedLog &log) {
                     std::cout << std::hex << std::setw(2) << std::setfill('0')
                             << static_cast<int>(byte);
                 }
-            } else if constexpr (std::is_same_v<T, std::vector<std::string> >) {
+            } else if constexpr (std::is_same_v<T, ethereum_decoder::RawJson>) {
+                std::cout << value.json;
+            } } else if constexpr (std::is_same_v<T, std::vector<std::string> >) {
                 std::cout << "[";
                 for (size_t i = 0; i < value.size(); i++) {
                     if (i > 0) std::cout << ", ";
