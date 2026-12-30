@@ -11,6 +11,7 @@ struct ClickHouseConfig {
     std::string password;
     std::string database;
     int port = 9440;
+    int timeoutSeconds = 300;  // socket send/receive timeout; a busy server can take long to acknowledge an insert
 };
 
 } // namespace decode_clickhouse

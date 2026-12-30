@@ -26,6 +26,10 @@ struct LogRecord {
     std::string topic1;
     std::string topic2;
     std::string topic3;
+
+    // Optional: read when the log query returns a column of that name
+    uint32_t blockTimestamp = 0;  // blockTimestamp / block_timestamp (DateTime or integer seconds)
+    uint64_t txIndex = 0;         // txIndex / tx_index
 };
 
 struct ContractABI {

@@ -110,6 +110,10 @@ add_executable(decode_log app/decode_log/main.cpp app/decode_log/src/decode_log_
 target_include_directories(decode_log PRIVATE app/decode_log)
 target_link_libraries(decode_log ethereum_decoder)
 
+# Single-thread decoding throughput benchmark (no ClickHouse needed)
+add_executable(bench_decode app/bench_decode/main.cpp)
+target_link_libraries(bench_decode ethereum_decoder)
+
 add_executable(decode_clickhouse app/decode_clickhouse/main.cpp app/decode_clickhouse/src/decode_clickhouse_arg_parser.cpp app/decode_clickhouse/src/clickhouse/clickhouse_client.cpp app/decode_clickhouse/src/clickhouse/clickhouse_ethereum.cpp app/decode_clickhouse/src/clickhouse/clickhouse_query_config.cpp app/decode_clickhouse/src/parquet/parquet_database_writer.cpp app/decode_clickhouse/src/log-writer/database_writer.cpp app/decode_clickhouse/src/log-writer/clickhouse_writer.cpp app/decode_clickhouse/src/progress_display.cpp)
 target_include_directories(decode_clickhouse PRIVATE app/decode_clickhouse)
 target_link_libraries(decode_clickhouse ethereum_decoder)

@@ -114,7 +114,13 @@ The query templates support the following variables:
 - `{START_BLOCK}` - Starting block number
 - `{END_BLOCK}` - Ending block number
 - `{PAGE_SIZE}` - Number of records per page
-- `{OFFSET}` - Offset for pagination
+- `{FIRST_PAGE}` - `1` on the first page, `0` after it (keyset paging)
+- `{AFTER_BLOCK}`, `{AFTER_LOG_INDEX}` - blockNumber and logIndex of the last row of the previous page (keyset paging)
+- `{OFFSET}` - Offset for LIMIT/OFFSET paging (only used by queries that do not use `{AFTER_BLOCK}`; slower on large ranges)
+
+The first nine columns are read by position (transactionHash, blockNumber, address, data, logIndex, topic0..topic3).
+Columns named `blockTimestamp`/`block_timestamp` and `txIndex`/`tx_index` are read by name when present and can be
+written to the decoded table (see `decoded_logs.columns` in `config.json`).
 
 ### Contract ABI Query
 - `{ADDRESS_LIST}` - Comma-separated list of contract addresses

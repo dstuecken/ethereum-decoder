@@ -47,8 +47,8 @@ namespace decode_clickhouse {
 
         options.SetCompressionMethod(clickhouse::CompressionMethod::None);
         options.SetConnectionConnectTimeout(std::chrono::seconds(30));
-        options.SetConnectionRecvTimeout(std::chrono::seconds(30));
-        options.SetConnectionSendTimeout(std::chrono::seconds(30));
+        options.SetConnectionRecvTimeout(std::chrono::seconds(config_.timeoutSeconds));
+        options.SetConnectionSendTimeout(std::chrono::seconds(config_.timeoutSeconds));
 
         return std::make_shared<clickhouse::Client>(options);
     }
@@ -110,8 +110,8 @@ namespace decode_clickhouse {
 
         // Increase timeouts for cloud connections
         options.SetConnectionConnectTimeout(std::chrono::seconds(30));
-        options.SetConnectionRecvTimeout(std::chrono::seconds(30));
-        options.SetConnectionSendTimeout(std::chrono::seconds(30));
+        options.SetConnectionRecvTimeout(std::chrono::seconds(config_.timeoutSeconds));
+        options.SetConnectionSendTimeout(std::chrono::seconds(config_.timeoutSeconds));
 
         // Connection pool handles client creation
 

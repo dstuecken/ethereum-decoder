@@ -4,5 +4,18 @@
     "contract_abi_file": "contract_abi.sql",
     "decoded_logs_insert_file": "decoded_logs_insert.sql",
     "clickhouse_settings_file": "clickhouse_settings.sql"
+  },
+  "decoded_logs": {
+    "insert_mode": "native",
+    "table": "decoded_logs",
+    "columns": {
+      "transactionHash": "transactionHash",
+      "logIndex": "logIndex",
+      "contractAddress": "contractAddress",
+      "eventName": "eventName",
+      "eventSignature": "eventSignature",
+      "signature": "signature",
+      "args": "args"
+    }
   }
 }

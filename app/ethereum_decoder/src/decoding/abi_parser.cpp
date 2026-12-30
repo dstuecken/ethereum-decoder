@@ -8,8 +8,32 @@
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <sstream>
+#include <algorithm>
 
 namespace ethereum_decoder {
+
+namespace {
+// The decoder recurses over array/tuple nesting, so bound it (Solidity code never comes close)
+bool typeWithinLimits(const std::string& canonical) {
+    // the decoder walks these strings per element and recurses per tuple/array level: keep both small
+    if (canonical.size() > 1024) return false;
+    int depth = 0, maxDepth = 0;
+    size_t dims = 0;
+    for (char c : canonical) {
+        if (c == '(') maxDepth = std::max(maxDepth, ++depth);
+        else if (c == ')') --depth;
+        else if (c == '[') ++dims;
+    }
+    return maxDepth <= 16 && dims <= 32;
+}
+}  // namespace
+
+bool ABIParser::typesWithinLimits(const ABIEvent& event) {
+    for (const auto& input : event.inputs) {
+        if (!typeWithinLimits(getCanonicalType(input))) return false;
+    }
+    return true;
+}
 
 std::unique_ptr<ABI> ABIParser::parseFromString(const std::string& jsonStr) {
     auto abi = std::make_unique<ABI>();
@@ -19,8 +43,26 @@ std::unique_ptr<ABI> ABIParser::parseFromString(const std::string& jsonStr) {
         
         for (const auto& item : abiJson) {
             if (item["type"] == "event") {
-                ABIEvent event = parseEvent(item);
+                ABIEvent event;
+                try {
+                    event = parseEvent(item);
+                } catch (const std::length_error&) {
+                    continue;  // absurdly nested types: skip the event, keep the rest of the ABI
+                }
+                if (!typesWithinLimits(event)) {
+                    continue;  // absurdly nested or long types: skip the event, keep the rest of the ABI
+                }
                 event.signature = computeEventSignature(event);
+                event.signatureText = computeEventSignatureText(event);
+                for (const auto& input : event.inputs) {
+                    if (input.indexed) {
+                        event.indexedInputs.push_back(input);
+                    } else {
+                        event.dataInputs.push_back(input);
+                        // canonical form: tuples become "(t1,t2,...)" so the decoder sees their components
+                        event.dataTypes.push_back(getCanonicalType(input));
+                    }
+                }
                 
                 abi->events.push_back(event);
                 abi->eventsBySignature[event.signature] = event;
@@ -63,7 +105,10 @@ ABIEvent ABIParser::parseEvent(const nlohmann::json& eventJson) {
     return event;
 }
 
-ABIInput ABIParser::parseInput(const nlohmann::json& inputJson) {
+ABIInput ABIParser::parseInput(const nlohmann::json& inputJson, int depth) {
+    if (depth > 16) {
+        throw std::length_error("ABI type nesting too deep");
+    }
     ABIInput input;
     
     input.name = inputJson.value("name", "");
@@ -73,11 +118,20 @@ ABIInput ABIParser::parseInput(const nlohmann::json& inputJson) {
     // Handle tuple components
     if (inputJson.contains("components")) {
         for (const auto& componentJson : inputJson["components"]) {
-            input.components.push_back(parseInput(componentJson));
+            input.components.push_back(parseInput(componentJson, depth + 1));
         }
     }
     
     return input;
+}
+
+std::string ABIParser::computeEventSignatureText(const ABIEvent& event) {
+    std::string text = event.name + "(";
+    for (size_t i = 0; i < event.inputs.size(); i++) {
+        if (i > 0) text += ",";
+        text += getCanonicalType(event.inputs[i]);
+    }
+    return text + ")";
 }
 
 std::string ABIParser::computeEventSignature(const ABIEvent& event) {
